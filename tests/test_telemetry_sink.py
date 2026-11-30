@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -213,8 +215,8 @@ async def test_writer_error_stored_in_sink() -> None:
     await asyncio.wait_for(sink.aclose(), timeout=2.0)
 
 
-async def test_aclose_does_not_deadlock_when_stop_is_batched_with_failing_write() -> None:
-    """R-03 regression: a failing write that already consumed _STOP must not hang.
+async def test_aclose_after_writer_failure_does_not_hang() -> None:
+    """Scenario A: a failing write that already consumed _STOP must not hang.
 
     ``aclose`` enqueues the stop sentinel immediately after the event. The
     writer batches both, consumes the sentinel, then fails. The old failure
@@ -226,15 +228,40 @@ async def test_aclose_does_not_deadlock_when_stop_is_batched_with_failing_write(
     await sink.start()
     await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
 
+    started = time.perf_counter()
     await asyncio.wait_for(sink.aclose(), timeout=2.0)
+    elapsed = time.perf_counter() - started
 
-    assert sink.error is not None
+    assert elapsed < 1.0, f"aclose took {elapsed:.3f}s"
+    assert isinstance(sink.error, RuntimeError)
     assert sink.pending == 0
     assert sink._writer is not None and sink._writer.done()
+    assert sink._handle is None
 
 
-async def test_aclose_after_writer_failure_is_prompt_and_cleans_queue() -> None:
-    """A failed writer exits promptly and leaves no queued events behind."""
+async def test_async_with_exit_after_writer_failure_does_not_hang() -> None:
+    """Scenario C: ``async with`` exit must not hang when the writer fails."""
+
+    path = _sink_path("deadlock_async_with")
+    captured: list[AsyncJSONLEventSink] = []
+
+    async def body() -> None:
+        async with _FailingSink(path, run_id="test-run") as sink:
+            captured.append(sink)
+            await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
+
+    started = time.perf_counter()
+    await asyncio.wait_for(body(), timeout=2.0)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0, f"async-with exit took {elapsed:.3f}s"
+    sink = captured[0]
+    assert isinstance(sink.error, RuntimeError)
+    assert sink._handle is None
+
+
+async def test_writer_failure_before_close_is_reported() -> None:
+    """Scenario B: the writer fails first; a later aclose() closes and stops."""
 
     path = _sink_path("deadlock_after_failure")
     sink = _FailingSink(path, run_id="test-run")
@@ -246,11 +273,13 @@ async def test_aclose_after_writer_failure_is_prompt_and_cleans_queue() -> None:
     assert sink._writer is not None and sink._writer.done()
 
     await asyncio.wait_for(sink.aclose(), timeout=2.0)
+    assert isinstance(sink.error, RuntimeError)
     assert sink.pending == 0
+    assert sink._handle is None
 
 
-async def test_flush_raises_promptly_after_writer_failure() -> None:
-    """flush must surface the writer error instead of blocking on join()."""
+async def test_flush_raises_after_writer_failure() -> None:
+    """flush surfaces the writer error (chained) instead of blocking on join()."""
 
     path = _sink_path("flush_after_failure")
     sink = _FailingSink(path, run_id="test-run")
@@ -258,14 +287,15 @@ async def test_flush_raises_promptly_after_writer_failure() -> None:
     await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
     await asyncio.wait_for(sink._writer, timeout=2.0)
 
-    with pytest.raises(RuntimeError, match="telemetry writer failed"):
+    with pytest.raises(RuntimeError, match="telemetry writer failed") as excinfo:
         await asyncio.wait_for(sink.flush(), timeout=2.0)
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
 
     await asyncio.wait_for(sink.aclose(), timeout=2.0)
 
 
-async def test_emit_after_failure_does_not_leave_pending_events() -> None:
-    """A rejected emit after failure must not poison a later flush."""
+async def test_emit_raises_after_writer_failure() -> None:
+    """A rejected emit after failure must not leave an event blocking flush()."""
 
     path = _sink_path("emit_after_failure")
     sink = _FailingSink(path, run_id="test-run")
@@ -279,6 +309,61 @@ async def test_emit_after_failure_does_not_leave_pending_events() -> None:
 
     assert sink.pending == 0
     await asyncio.wait_for(sink.aclose(), timeout=2.0)
+
+
+async def test_serialization_error_is_handled_like_write_error() -> None:
+    """An event whose ``model_dump_json`` raises must not deadlock close."""
+
+    class UnserializableCall(LLMCallEvent):
+        def model_dump_json(self, *args: Any, **kwargs: Any) -> str:
+            raise TypeError("cannot serialize event")
+
+    path = _sink_path("serialization_failure")
+    sink = AsyncJSONLEventSink(path, run_id="test-run")
+    await sink.start()
+    await sink.emit(UnserializableCall(event_type="llm_call", run_id="test-run"))
+
+    started = time.perf_counter()
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0, f"aclose took {elapsed:.3f}s"
+    assert isinstance(sink.error, TypeError)
+    assert "cannot serialize" in str(sink.error)
+    assert sink.pending == 0
+    assert sink._handle is None
+
+
+async def test_many_events_queued_when_writer_fails_are_drained() -> None:
+    """500 queued events are discarded on failure without blocking join()."""
+
+    class GatedFailingSink(AsyncJSONLEventSink):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.release = asyncio.Event()
+
+        async def _write_batch(self, lines: list[str]) -> None:
+            await self.release.wait()
+            raise OSError("simulated disk full")
+
+    path = _sink_path("many_events")
+    sink = GatedFailingSink(path, run_id="test-run")
+    await sink.start()
+    event = LLMCallEvent(event_type="llm_call", run_id="test-run")
+    for _ in range(500):
+        await sink.emit(event)
+
+    sink.release.set()
+    await asyncio.wait_for(sink._writer, timeout=2.0)
+
+    assert isinstance(sink.error, OSError)
+    assert sink.pending == 0
+
+    started = time.perf_counter()
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0, f"aclose took {elapsed:.3f}s"
+    assert sink._handle is None
 
 
 # ---------------------------------------------------------------------------
