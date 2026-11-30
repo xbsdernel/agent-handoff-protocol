@@ -97,21 +97,34 @@ class AsyncJSONLEventSink(EventSink):
         if not isinstance(event, Event):
             raise TypeError(f"event must be an Event, got {type(event).__name__}")
         await self.start()
-        self._emitted += 1
         await self._queue.put(event)
+        if self._error is not None:
+            # The writer may have failed while a bounded queue blocked us.
+            # Drop the item we just queued so a later flush() cannot hang.
+            self._drain_queue()
+            raise RuntimeError("telemetry writer failed") from self._error
+        self._emitted += 1
 
     async def flush(self) -> None:
         """Wait until every accepted event is written and flushed to disk."""
 
         if not self._started:
             return
+        if self._error is not None:
+            self._drain_queue()
+            raise RuntimeError("telemetry writer failed") from self._error
         await self._queue.join()
         await self._flush_file()
         if self._error is not None:
             raise RuntimeError("telemetry writer failed") from self._error
 
     async def aclose(self) -> None:
-        """Stop the writer and close the file. Safe to call more than once."""
+        """Stop the writer and close the file. Safe to call more than once.
+
+        The writer may already have exited after storing an error. In that
+        case no stop sentinel is queued: waiting for one would deadlock
+        because the only consumer is gone.
+        """
 
         if self._closed:
             return
@@ -119,9 +132,14 @@ class AsyncJSONLEventSink(EventSink):
         if not self._started:
             return
 
-        await self._queue.put(_STOP)
-        if self._writer is not None:
-            await self._writer
+        writer = self._writer
+        if writer is not None and not writer.done():
+            await self._queue.put(_STOP)
+        if writer is not None:
+            await writer
+        # Remove a sentinel that raced with writer exit, plus any events the
+        # dead writer could not consume, so queue.join() can never block.
+        self._drain_queue()
         await self._flush_file()
         if self._handle is not None:
             handle = self._handle
@@ -178,12 +196,20 @@ class AsyncJSONLEventSink(EventSink):
             raise
         except BaseException as exc:  # noqa: BLE001 - surfaced through flush()
             self._error = exc
-            # Keep draining so a concurrent flush()/aclose() cannot deadlock.
-            while True:
-                item = await self._queue.get()
-                self._queue.task_done()
-                if item is _STOP:
-                    return
+            # The stop sentinel may already have been consumed into this
+            # batch (``stop=True`` above). Waiting for another one would hang
+            # forever, so discard whatever is queued and exit immediately.
+            self._drain_queue()
+
+    def _drain_queue(self) -> None:
+        """Discard queued items without blocking, marking each as done."""
+
+        while True:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            self._queue.task_done()
 
     async def _write_batch(self, lines: list[str]) -> None:
         """Persist one batch off the event loop.

@@ -43,7 +43,11 @@ async def test_flush_drains_queue() -> None:
     sink = AsyncJSONLEventSink(path, run_id="test-run")
     event1 = LLMCallEvent(event_type="llm_call", run_id="test-run")
     event2 = ProtocolEvent(
-        event_type="handoff", run_id="test-run", from_agent="a", to_agent="b", message_type="HANDOFF"
+        event_type="handoff",
+        run_id="test-run",
+        from_agent="a",
+        to_agent="b",
+        message_type="HANDOFF",
     )
     await sink.start()
     await sink.emit(event1)
@@ -101,10 +105,7 @@ async def test_gated_write_batch_proof() -> None:
     await sink.start()
 
     # Emit many events rapidly; emit must never block.
-    tasks = [
-        sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
-        for _ in range(100)
-    ]
+    tasks = [sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run")) for _ in range(100)]
     await asyncio.gather(*tasks)
     assert sink.emitted == 100
     # The writer may not have processed all of them yet, but emit returned instantly.
@@ -177,6 +178,13 @@ async def test_emit_on_closed_sink_raises() -> None:
         await sink.emit(ev)
 
 
+class _FailingSink(AsyncJSONLEventSink):
+    """Sink whose background writer always fails on the first batch."""
+
+    async def _write_batch(self, lines: list[str]) -> None:
+        raise RuntimeError("simulated write failure")
+
+
 async def test_writer_error_stored_in_sink() -> None:
     """When the background writer fails, the error is stored in sink.error.
 
@@ -184,35 +192,93 @@ async def test_writer_error_stored_in_sink() -> None:
     that sink.error is set and that emit/flush propagate it.
     """
     path = _sink_path("error_store")
-
-    class FailingSink(AsyncJSONLEventSink):
-        async def _write_batch(self, lines: list[str]) -> None:
-            raise RuntimeError("simulated write failure")
-
-    sink = FailingSink(path, run_id="test-run")
+    sink = _FailingSink(path, run_id="test-run")
     await sink.start()
 
-    # Emit an event; the writer should fail and store the error
     ev = LLMCallEvent(event_type="llm_call", run_id="test-run")
     await sink.emit(ev)
+    # Waiting for the writer task is deterministic; sleeping races CI load.
+    await asyncio.wait_for(sink._writer, timeout=2.0)
 
-    # Give the background writer a moment to process the event and raise.
-    await asyncio.sleep(0.05)
-
-    # The error must be stored
     assert sink.error is not None, f"Expected sink.error to be set, got {sink.error}"
     assert isinstance(sink.error, RuntimeError)
     assert "simulated write failure" in str(sink.error)
 
-    # Emitting after the error must raise
     with pytest.raises(RuntimeError, match="telemetry writer failed"):
         await sink.emit(ev)
 
-    # Flushing must also raise
     with pytest.raises(RuntimeError, match="telemetry writer failed"):
         await sink.flush()
 
-    await sink.aclose()
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+
+
+async def test_aclose_does_not_deadlock_when_stop_is_batched_with_failing_write() -> None:
+    """R-03 regression: a failing write that already consumed _STOP must not hang.
+
+    ``aclose`` enqueues the stop sentinel immediately after the event. The
+    writer batches both, consumes the sentinel, then fails. The old failure
+    path waited for a second sentinel that never arrives, so ``aclose`` hung.
+    """
+
+    path = _sink_path("deadlock_batched_stop")
+    sink = _FailingSink(path, run_id="test-run")
+    await sink.start()
+    await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
+
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+
+    assert sink.error is not None
+    assert sink.pending == 0
+    assert sink._writer is not None and sink._writer.done()
+
+
+async def test_aclose_after_writer_failure_is_prompt_and_cleans_queue() -> None:
+    """A failed writer exits promptly and leaves no queued events behind."""
+
+    path = _sink_path("deadlock_after_failure")
+    sink = _FailingSink(path, run_id="test-run")
+    await sink.start()
+    await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
+    await asyncio.wait_for(sink._writer, timeout=2.0)
+
+    assert sink.pending == 0
+    assert sink._writer is not None and sink._writer.done()
+
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+    assert sink.pending == 0
+
+
+async def test_flush_raises_promptly_after_writer_failure() -> None:
+    """flush must surface the writer error instead of blocking on join()."""
+
+    path = _sink_path("flush_after_failure")
+    sink = _FailingSink(path, run_id="test-run")
+    await sink.start()
+    await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
+    await asyncio.wait_for(sink._writer, timeout=2.0)
+
+    with pytest.raises(RuntimeError, match="telemetry writer failed"):
+        await asyncio.wait_for(sink.flush(), timeout=2.0)
+
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+
+
+async def test_emit_after_failure_does_not_leave_pending_events() -> None:
+    """A rejected emit after failure must not poison a later flush."""
+
+    path = _sink_path("emit_after_failure")
+    sink = _FailingSink(path, run_id="test-run")
+    await sink.start()
+    event = LLMCallEvent(event_type="llm_call", run_id="test-run")
+    await sink.emit(event)
+    await asyncio.wait_for(sink._writer, timeout=2.0)
+
+    with pytest.raises(RuntimeError, match="telemetry writer failed"):
+        await sink.emit(event)
+
+    assert sink.pending == 0
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -222,4 +288,6 @@ async def test_writer_error_stored_in_sink() -> None:
 
 def system_error(detail: str = "") -> SystemEvent:
     """Convenience constructor for a SystemEvent with severity='error'."""
-    return SystemEvent(event_type="system.error", severity="error", run_id="test-run", detail=detail)  # type: ignore[arg-expr]
+    return SystemEvent(
+        event_type="system.error", severity="error", run_id="test-run", detail=detail
+    )  # type: ignore[arg-expr]
