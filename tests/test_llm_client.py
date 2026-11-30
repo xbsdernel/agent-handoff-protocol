@@ -6,8 +6,10 @@ no network, GPU or real engine is required.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -48,6 +50,54 @@ def make_client(
     kwargs.setdefault("api_key", "test")
     kwargs.setdefault("model", "mock-model")
     return UnifiedLLMClient(base_url="http://test/v1", http_client=http, **kwargs)
+
+
+def make_fake_engine_client(
+    create: Any,
+    sink: EventSink | None = None,
+) -> UnifiedLLMClient:
+    """Build a client whose ``chat.completions.create`` is a local fake."""
+
+    engine = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        close=lambda: None,
+    )
+    return UnifiedLLMClient(
+        base_url="http://127.0.0.1:9/v1",
+        model="fake-model",
+        client=engine,  # type: ignore[arg-type] - only chat.completions is used
+        event_sink=sink,
+        run_id="run-cancel",
+    )
+
+
+class HangingEngine:
+    """Fake engine whose completion blocks until the caller cancels it."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def create(self, **kwargs: Any) -> Any:
+        self.started.set()
+        await asyncio.sleep(30)
+        raise AssertionError("hanging completion must be cancelled")
+
+
+class FailingStream:
+    """Async stream that raises after the client has begun reading."""
+
+    def __aiter__(self) -> FailingStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        raise RuntimeError("stream exploded")
+
+
+class MidStreamFailureEngine:
+    """Fake engine that hands back a stream which fails mid-flight."""
+
+    async def create(self, **kwargs: Any) -> Any:
+        return FailingStream()
 
 
 @pytest.fixture
@@ -315,3 +365,122 @@ async def test_telemetry_failures_never_break_inference() -> None:
         await client.aclose()
 
     assert result.text
+
+
+# ---------------------------------------------------------------------------
+# Cancellation, timeouts and failure classification (R-05)
+# ---------------------------------------------------------------------------
+
+
+async def test_timeout_cancellation_recorded_as_failure() -> None:
+    """A workflow timeout must produce one ``success=False`` event (R-05)."""
+
+    sink = RecordingSink()
+    engine = HangingEngine()
+    client = make_fake_engine_client(engine.create, sink)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            client.chat([{"role": "user", "content": "hang"}]),
+            timeout=0.2,
+        )
+
+    assert len(sink.events) == 1
+    event = sink.events[0]
+    assert isinstance(event, LLMCallEvent)
+    assert event.success is False
+    assert event.error is not None
+    assert "Cancelled" in event.error
+
+
+async def test_task_cancel_recorded_as_failure_and_propagates() -> None:
+    """``task.cancel()`` must emit a failure event and still propagate (R-05)."""
+
+    sink = RecordingSink()
+    engine = HangingEngine()
+    client = make_fake_engine_client(engine.create, sink)
+
+    task = asyncio.create_task(client.chat([{"role": "user", "content": "hang"}]))
+    await asyncio.wait_for(engine.started.wait(), timeout=1.0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(sink.events) == 1
+    event = sink.events[0]
+    assert isinstance(event, LLMCallEvent)
+    assert event.success is False
+    assert event.error is not None
+    assert "Cancelled" in event.error
+
+
+async def test_midstream_error_recorded_as_failure() -> None:
+    """An error after streaming starts is a failure, not a success (R-05)."""
+
+    sink = RecordingSink()
+    client = make_fake_engine_client(MidStreamFailureEngine().create, sink)
+
+    with pytest.raises(RuntimeError, match="stream exploded"):
+        await client.chat([{"role": "user", "content": "explode"}])
+
+    assert len(sink.events) == 1
+    event = sink.events[0]
+    assert event.success is False
+    assert event.error is not None
+    assert "stream exploded" in event.error
+    assert event.ttft_ms == 0.0
+
+
+async def test_emit_failure_does_not_mask_original_exception() -> None:
+    """A telemetry failure inside ``finally`` must not replace the real error."""
+
+    class BrokenSink(EventSink):
+        async def emit(self, event: Event) -> None:
+            raise RuntimeError("telemetry down")
+
+        async def flush(self) -> None:
+            return None
+
+    client = make_fake_engine_client(MidStreamFailureEngine().create, BrokenSink())
+
+    with pytest.raises(RuntimeError, match="stream exploded"):
+        await client.chat([{"role": "user", "content": "explode"}])
+
+
+async def test_emit_failure_does_not_mask_cancellation() -> None:
+    """A telemetry failure while recording a cancellation still times out."""
+
+    class BrokenSink(EventSink):
+        async def emit(self, event: Event) -> None:
+            raise RuntimeError("telemetry down")
+
+        async def flush(self) -> None:
+            return None
+
+    engine = HangingEngine()
+    client = make_fake_engine_client(engine.create, BrokenSink())
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            client.chat([{"role": "user", "content": "hang"}]),
+            timeout=0.2,
+        )
+
+
+async def test_success_path_unchanged() -> None:
+    """A normal completion still records exactly one successful event (R-05)."""
+
+    sink = RecordingSink()
+    client = make_client(event_sink=sink, run_id="run-ok")
+    try:
+        result = await client.chat([{"role": "user", "content": "hello success"}])
+    finally:
+        await client.aclose()
+
+    assert result.text
+    assert len(sink.events) == 1
+    event = sink.events[0]
+    assert isinstance(event, LLMCallEvent)
+    assert event.success is True
+    assert event.error is None

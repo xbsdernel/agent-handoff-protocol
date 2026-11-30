@@ -78,7 +78,14 @@ class WorkflowEvent(Event):
 
 
 class LLMCallEvent(Event):
-    """One completion request, with the metrics needed for latency analysis."""
+    """One completion request, with the metrics needed for latency analysis.
+
+    ``success`` is ``False`` for ordinary exceptions *and* for cancellations
+    (for example a workflow timeout), with the reason in ``error``. Calls that
+    fail before the first token report ``ttft_ms=0.0`` because the field is
+    non-nullable; aggregations must filter on ``success`` instead of treating
+    ``0.0`` as a real measurement.
+    """
 
     event_type: Literal["llm_call"] = "llm_call"
     engine_name: str = "unknown"
