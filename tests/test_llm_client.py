@@ -484,3 +484,43 @@ async def test_success_path_unchanged() -> None:
     assert isinstance(event, LLMCallEvent)
     assert event.success is True
     assert event.error is None
+
+
+async def test_cancellation_during_successful_emit_propagates() -> None:
+    """Cancelling a successful call while telemetry is emitted must propagate.
+
+    The call already completed, so there is no original exception to protect.
+    A ``CancelledError`` delivered while awaiting ``emit`` must reach the
+    caller instead of being swallowed and reported as a normal result (R-05).
+    """
+
+    class BlockingSink(EventSink):
+        def __init__(self) -> None:
+            self.events: list[Event] = []
+            self.entered = asyncio.Event()
+
+        async def emit(self, event: Event) -> None:
+            self.events.append(event)
+            self.entered.set()
+            await asyncio.sleep(30)
+
+        async def flush(self) -> None:
+            return None
+
+    sink = BlockingSink()
+    client = make_client(event_sink=sink, run_id="run-cancel-emit")
+    try:
+        task = asyncio.create_task(client.chat([{"role": "user", "content": "hello success"}]))
+        await asyncio.wait_for(sink.entered.wait(), timeout=2.0)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(sink.events) == 1
+        event = sink.events[0]
+        assert isinstance(event, LLMCallEvent)
+        assert event.success is True
+        assert event.error is None
+    finally:
+        await client.aclose()

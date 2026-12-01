@@ -273,6 +273,7 @@ class UnifiedLLMClient:
                 else 0.0
             )
             await self._emit_call(
+                suppress_cancellation=failure is not None,
                 success=completed,
                 ttft_ms=ttft_ms,
                 latency_ms=total_latency_ms,
@@ -344,13 +345,16 @@ class UnifiedLLMClient:
             ) from exc
         return document
 
-    async def _emit_call(self, **fields: Any) -> None:
+    async def _emit_call(self, *, suppress_cancellation: bool = False, **fields: Any) -> None:
         """Emit one telemetry event; telemetry must never break inference.
 
         The sink's ``emit`` is non-blocking by contract, so awaiting it in a
         cancelled task's ``finally`` does not delay cancellation noticeably.
-        A second cancellation delivered while emitting is swallowed here so it
-        cannot mask the exception or cancellation already being propagated.
+        When the call already failed, a second cancellation delivered while
+        emitting is swallowed so it cannot mask the exception being propagated
+        (``suppress_cancellation``). On the success path there is no original
+        exception to protect, so a cancellation is re-raised and the caller
+        still observes ``CancelledError``.
         """
 
         if self._event_sink is None:
@@ -366,6 +370,8 @@ class UnifiedLLMClient:
             )
             await self._event_sink.emit(event)
         except asyncio.CancelledError:
+            if not suppress_cancellation:
+                raise
             return
         except Exception:  # noqa: BLE001 - telemetry is best-effort
             return
