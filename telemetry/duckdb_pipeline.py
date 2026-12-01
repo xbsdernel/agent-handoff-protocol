@@ -1,190 +1,226 @@
-"""DuckDB pipeline for events.jsonl → events.parquet (Issue #19).
+"""DuckDB pipeline for events.jsonl → events.parquet → DuckDB (Issue #19, R-12).
 
-Provides a utility to convert raw ``events.jsonl`` logs into a Parquet file
-and register high-performance DuckDB SQL views for analytical querying.
+Converts raw ``events.jsonl`` logs into a Parquet file and a persisted DuckDB
+``events_table`` using DuckDB's JSON reader, so no hand-rolled Arrow type
+inference (and no ``pyarrow`` import) is required.
 
-Depends on:
-- ``pyarrow`` (already available in the environment)
-- ``duckdb`` (install separately: ``pip install duckdb``)
+The column schema is **declared** from the telemetry event models rather than
+inferred from the data. Every known column is always present (NULL when not
+applicable), so analytical views never fail on a missing column and mixed
+schema versions load side by side.
 
-The pipeline is designed so that, when ``duckdb`` is absent, the conversion
-step is skipped and a warning is logged; the Parquet file is still written
-via PyArrow if desired.
+Typical use::
+
+    result = run_pipeline("runs/abc/events.jsonl")
+    print(result.rows, result.rejected_lines)
+
+Failures raise :class:`PipelineError` instead of degrading to a warning string.
 """
 
 from __future__ import annotations
 
-import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-import pyarrow as pa
-import pyarrow.parquet as pq
+from typing import Any, Final
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Utility: JSONL → PyArrow Table
-# ---------------------------------------------------------------------------
+#: Declared DuckDB column schema for every telemetry event family this repo can
+#: emit (``telemetry/models.py``). Types are stable regardless of the values in
+#: a particular file; unknown extra JSON keys are ignored.
+EVENT_COLUMNS: Final[dict[str, str]] = {
+    # Base envelope (telemetry.interfaces.Event).
+    "schema_version": "VARCHAR",
+    "event_id": "VARCHAR",
+    "run_id": "VARCHAR",
+    "workflow_id": "VARCHAR",
+    "event_type": "VARCHAR",
+    "timestamp_ns": "BIGINT",
+    # Protocol / handoff / system events (ProtocolEvent and subclasses).
+    "message_id": "VARCHAR",
+    "acknowledged_message_id": "VARCHAR",
+    "message_type": "VARCHAR",
+    "from_agent": "VARCHAR",
+    "to_agent": "VARCHAR",
+    "hop_count": "BIGINT",
+    "attempt": "BIGINT",
+    "error_code": "VARCHAR",
+    "state": "VARCHAR",
+    "detail": "VARCHAR",
+    "valid_schema": "BOOLEAN",
+    "severity": "VARCHAR",
+    # LLM call metrics (LLMCallEvent).
+    "engine_name": "VARCHAR",
+    "model_name": "VARCHAR",
+    "ttft_ms": "DOUBLE",
+    "latency_ms": "DOUBLE",
+    "tokens_per_second": "DOUBLE",
+    "prompt_tokens": "BIGINT",
+    "completion_tokens": "BIGINT",
+    "total_tokens": "BIGINT",
+    "finish_reason": "VARCHAR",
+    "success": "BOOLEAN",
+    "error": "VARCHAR",
+}
 
-def _jsonl_to_parquet_table(path: Path) -> pa.Table | None:
-    """Convert a JSONL event file into a PyArrow Table.
 
-    Returns ``None`` if the file is empty or contains no parseable events.
-    """
-    events: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
+@dataclass(frozen=True, slots=True)
+class PipelineResult:
+    """Outcome of one ``events.jsonl`` conversion."""
+
+    rows: int
+    rejected_lines: int
+    parquet_path: Path
+    duckdb_path: Path
+
+
+class PipelineError(RuntimeError):
+    """The events file could not be converted into Parquet / DuckDB."""
+
+
+def _quote(value: str | Path) -> str:
+    """Return a SQL string literal, doubling embedded single quotes."""
+
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _column_map_sql() -> str:
+    """DuckDB ``columns={...}`` literal built from :data:`EVENT_COLUMNS`."""
+
+    entries = ", ".join(f"{_quote(name)}: {_quote(type_)}" for name, type_ in EVENT_COLUMNS.items())
+    return "{" + entries + "}"
+
+
+def _empty_table_sql() -> str:
+    """DDL for an empty ``events_table`` with the declared schema."""
+
+    columns = ", ".join(f"{name} {type_}" for name, type_ in EVENT_COLUMNS.items())
+    return f"CREATE OR REPLACE TABLE events_table ({columns})"
+
+
+def _count_non_blank_lines(path: Path) -> int:
+    """Count non-empty lines so ``rejected_lines`` can be derived exactly."""
+
+    count = 0
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                payload = json.loads(line)
-                if isinstance(payload, dict):
-                    events.append(payload)
-            except json.JSONDecodeError:
-                continue
+            if line.strip():
+                count += 1
+    return count
 
-    if not events:
-        return None
-
-    # Collect all unique keys across events to form the schema
-    all_keys: set[str] = set()
-    for ev in events:
-        all_keys.update(ev.keys())
-
-    # Build columns
-    columns: dict[str, list[Any]] = {k: [] for k in all_keys}
-    for ev in events:
-        for k in all_keys:
-            columns[k].append(ev.get(k))
-
-    # Convert types where possible
-    # If a column looks entirely integral, cast to int; if float-looking, cast to float
-    table_columns: list[pa.Field] = []
-    arrays: list[pa.Array] = []
-    for k in all_keys:
-        col = columns[k]
-        # Try to infer type from non-None values
-        non_none = [v for v in col if v is not None]
-        if not non_none:
-            # All None → just use string/large_string
-            arrays.append(pa.array(col, type=pa.string()))
-            table_columns.append(pa.field(k, pa.string()))
-            continue
-
-        # Check if all are int
-        if all(isinstance(v, int) for v in non_none):
-            arrays.append(pa.array(col, type=pa.int64()))
-            table_columns.append(pa.field(k, pa.int64()))
-        elif all(isinstance(v, float) for v in non_none):
-            arrays.append(pa.array(col, type=pa.float64()))
-            table_columns.append(pa.field(k, pa.float64()))
-        else:
-            arrays.append(pa.array(col, type=pa.string()))
-            table_columns.append(pa.field(k, pa.string()))
-
-    return pa.table({k: arr for k, arr in zip(all_keys, arrays)}, schema=pa.schema(table_columns))
-
-
-# ---------------------------------------------------------------------------
-# Main pipeline function
-# ---------------------------------------------------------------------------
 
 def run_pipeline(
     events_path: str | Path,
     *,
     parquet_path: str | Path | None = None,
     duckdb_path: str | Path | None = None,
-) -> tuple[pa.Table | None, list[str]]:
-    """Run the full events.jsonl → Parquet → DuckDB pipeline.
+) -> PipelineResult:
+    """Convert ``events.jsonl`` to Parquet and a persisted DuckDB table.
 
     Parameters
     ----------
     events_path:
-        Path to the raw ``events.jsonl`` file.
+        Path to the raw ``events.jsonl`` file. Must exist.
     parquet_path:
-        Optional output path for the Parquet file. If ``None``, derived from
-        ``events_path`` by replacing the extension with ``.parquet``.
+        Output Parquet path. Defaults to ``events_path`` with a ``.parquet``
+        suffix. An existing file is overwritten.
     duckdb_path:
-        Optional path for the DuckDB database file. If ``None``, an in-memory
-        DuckDB instance is used (requires ``duckdb`` to be installed).
+        DuckDB database file. Defaults to ``events_path`` with a ``.duckdb``
+        suffix. The ``events_table`` is created (or replaced) inside it.
 
     Returns
     -------
-    table:
-        The PyArrow Table built from the JSONL events, or ``None`` if the
-        file was empty/unparseable.
-    warnings:
-        List of Warning-strings describing any conditions (e.g. duckdb not
-        available, file empty, etc.).
+    PipelineResult:
+        ``rows`` loaded, ``rejected_lines`` skipped, and the resolved output
+        paths.
+
+    Raises
+    ------
+    PipelineError:
+        If the input file is missing or the conversion fails.
     """
-    warnings: list[str] = []
 
     events_path = Path(events_path)
     if not events_path.is_file():
-        warnings.append(f"events file not found: {events_path}")
-        return None, warnings
+        raise PipelineError(f"events file not found: {events_path}")
 
-    # Step 1: JSONL → PyArrow Table
-    table = _jsonl_to_parquet_table(events_path)
-    if table is None:
-        warnings.append("events.jsonl was empty or contained no parseable rows")
-        return None, warnings
+    parquet_path = (
+        Path(parquet_path) if parquet_path is not None else events_path.with_suffix(".parquet")
+    )
+    duckdb_path = (
+        Path(duckdb_path) if duckdb_path is not None else events_path.with_suffix(".duckdb")
+    )
+    parquet_path.parent.mkdir(parents=True, exist_ok=True)
+    duckdb_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Step 2: Write Parquet file
-    if parquet_path is None:
-        parquet_path = str(events_path.with_suffix(".parquet"))
-    parquet_path = Path(parquet_path)
     try:
-        pq.write_table(table, parquet_path)
-        warnings.append(f"Wrote Parquet file to {parquet_path}")
-    except Exception as exc:  # noqa: BLE001 - write failure is non-fatal
-        warnings.append(f"Failed to write Parquet: {exc}")
-        table = None
+        import duckdb
+    except ImportError as exc:  # pragma: no cover - duckdb is a declared dependency
+        raise PipelineError("duckdb is required for the telemetry pipeline") from exc
 
-    # Step 3: DuckDB views (best-effort)
-    duckdb_available = False
+    non_blank_lines = _count_non_blank_lines(events_path)
+
     try:
-        import duckdb  # type: ignore[import-not-found]
-
-        duckdb_available = True
-    except ImportError:
-        warnings.append("duckdb not installed; skipping DuckDB view registration")
-        warnings.append("pip install duckdb to enable SQL analytics over Parquet")
-
-    if duckdb_available and duckdb_path is not None:
+        con = duckdb.connect()
         try:
-            import duckdb as _duckdb
-
-            con = _duckdb.connect(str(duckdb_path))
-            # Register the Parquet file as a relation
-            con.execute("SELECT * FROM read_parquet(?, limits=1)", [str(parquet_path)])  # sanity check
-            # Register as a table for view creation
-            con.execute(f"CREATE OR REPLACE TABLE events_table AS SELECT * FROM read_parquet('{parquet_path}')")
-            warnings.append(f"Registered events table in DuckDB at {duckdb_path}")
+            if non_blank_lines == 0:
+                con.execute(_empty_table_sql())
+                con.execute(
+                    f"COPY events_table TO {_quote(parquet_path)} "
+                    "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+            else:
+                source = (
+                    f"read_json({_quote(events_path)}, columns={_column_map_sql()}, "
+                    "format='newline_delimited', ignore_errors=true)"
+                )
+                # ``ignore_errors=true`` yields an all-NULL row for an
+                # unparsable line; a real event always has an ``event_type``,
+                # so this filter drops exactly the rejected lines.
+                con.execute(
+                    f"COPY (SELECT * FROM {source} WHERE event_type IS NOT NULL) "
+                    f"TO {_quote(parquet_path)} (FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+            rows = int(
+                con.execute(
+                    f"SELECT count(*) FROM read_parquet({_quote(parquet_path)})"
+                ).fetchone()[0]
+            )
+        finally:
             con.close()
-        except Exception as exc:  # noqa: BLE001 - DB errors should not break the pipeline
-            warnings.append(f"DuckDB setup warning: {exc}")
-    elif duckdb_available and duckdb_path is None:
-        # In-memory mode
+
+        con = duckdb.connect(str(duckdb_path))
         try:
-            import duckdb as _duckdb  # type: ignore[assignment]
-
-            con = _duckdb.connect()
-            con.execute(f"CREATE OR REPLACE TABLE events_table AS SELECT * FROM read_parquet('{parquet_path}')")
-            warnings.append("Created in-memory DuckDB table from Parquet")
+            con.execute(
+                "CREATE OR REPLACE TABLE events_table AS "
+                f"SELECT * FROM read_parquet({_quote(parquet_path)})"
+            )
+        finally:
             con.close()
-        except Exception as exc:  # noqa: BLE001
-            warnings.append(f"In-memory DuckDB failed: {exc}")
+    except PipelineError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - re-raised as a typed pipeline error
+        raise PipelineError(f"failed to build the telemetry pipeline: {exc}") from exc
 
-    # Step 4: Return the table and all warnings
-    return table, warnings
+    rejected_lines = max(0, non_blank_lines - rows)
+    logger.info(
+        "telemetry pipeline: %d rows, %d rejected, parquet=%s duckdb=%s",
+        rows,
+        rejected_lines,
+        parquet_path,
+        duckdb_path,
+    )
+    return PipelineResult(
+        rows=rows,
+        rejected_lines=rejected_lines,
+        parquet_path=parquet_path,
+        duckdb_path=duckdb_path,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Pre-built DuckDB SQL views (when duckdb is available)
+# Pre-built DuckDB SQL views (R-13 owns the view SQL)
 # ---------------------------------------------------------------------------
 
 VIEW_DEFINITIONS: dict[str, str] = {
@@ -233,6 +269,7 @@ def register_views(
 
     Returns a dict mapping view name → query result (as list of dicts).
     """
+
     results: dict[str, Any] = {}
     for view_name, sql in VIEW_DEFINITIONS.items():
         try:
