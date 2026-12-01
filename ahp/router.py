@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from pydantic import ValidationError
+
 from ahp.models import (
     AckMessage,
     AckStatus,
@@ -41,6 +43,7 @@ from ahp.state_machine import (
 )
 from telemetry.interfaces import EventSink
 from telemetry.models import ProtocolEvent as RouterEvent
+from telemetry.safe_emit import record_invalid_event, safe_emit
 
 #: An agent handler receives one message and optionally returns the next one.
 AgentHandler = Callable[[AHPMessage], Awaitable[AHPMessage | None]]
@@ -278,26 +281,36 @@ class InProcessRouter:
         if self._event_sink is None:
             return
         workflow_id = conversation_id or (message.conversation_id if message else None)
-        event = RouterEvent(
-            run_id=self.run_id,
-            workflow_id=workflow_id,
-            event_type=event_type,
-            message_id=str(message.message_id) if message else None,
-            acknowledged_message_id=(
-                str(message.acknowledged_message_id) if isinstance(message, AckMessage) else None
-            ),
-            message_type=str(message.type) if message else None,
-            from_agent=message.from_agent if message else None,
-            to_agent=message.to_agent if message else None,
-            hop_count=message.hop_count if message else None,
-            attempt=attempt,
-            error_code=str(error_code) if error_code else None,
-            state=state,
-            detail=detail,
-            valid_schema=valid_schema,
-        )
         try:
-            await self._event_sink.emit(event)
+            event = RouterEvent(
+                run_id=self.run_id,
+                workflow_id=workflow_id,
+                event_type=event_type,
+                message_id=str(message.message_id) if message else None,
+                acknowledged_message_id=(
+                    str(message.acknowledged_message_id)
+                    if isinstance(message, AckMessage)
+                    else None
+                ),
+                message_type=str(message.type) if message else None,
+                from_agent=message.from_agent if message else None,
+                to_agent=message.to_agent if message else None,
+                hop_count=message.hop_count if message else None,
+                attempt=attempt,
+                error_code=str(error_code) if error_code else None,
+                state=state,
+                detail=detail,
+                valid_schema=valid_schema,
+            )
+        except (ValidationError, TypeError) as exc:
+            # A malformed router event is a bug: record it, never break routing.
+            record_invalid_event(self._event_sink, exc)
+            return
+        try:
+            await safe_emit(self._event_sink, event)
+        except (ValidationError, TypeError):
+            # ``safe_emit`` already logged and counted it; keep routing.
+            return
         except Exception:  # noqa: BLE001 - telemetry must never break routing
             return
 

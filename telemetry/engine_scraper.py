@@ -4,16 +4,25 @@ Periodically polls the engine's Prometheus /metrics endpoint at 1 Hz during
 active runs, parses the Prometheus text format, and appends time-series
 points to ``engine_metrics.jsonl``.
 
+Failure policy (R-07): network/hardware failures are logged at ``WARNING``
+(rate-limited) and counted; malformed events or other programming errors are
+logged at ``ERROR`` with a traceback, counted as ``invalid_events`` and never
+silently swallowed. The scraper itself never raises into the run.
+
 Depends on Issue #17 (shared telemetry models & async JSONL sink).
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import logging
 from typing import Any
 
+from telemetry.models import ProtocolEvent
+from telemetry.safe_emit import record_invalid_event, safe_emit
 from telemetry.sink import AsyncJSONLEventSink
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Prometheus text-format parsing
@@ -30,22 +39,26 @@ _PROMETHEUS_GAUGES: tuple[str, ...] = (
 def _parse_prometheus_text(text: str) -> dict[str, float]:
     """Parse a Prometheus text-format dump into a dict of gauge values.
 
-    Returns only the metrics listed in ``_PROMETHEUS_GAUGES``.
+    Returns only the metrics listed in ``_PROMETHEUS_GAUGES``. A malformed
+    sample value is skipped (per line) rather than aborting the whole dump.
     """
     result: dict[str, float] = {}
-    with contextlib.suppress(ValueError):
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            # Prometheus format: metric{labels} value [timestamp]
-            # We strip labels and just keep the bare metric name + value
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            metric_name = parts[0].rstrip("{").rstrip("}")
-            if metric_name in _PROMETHEUS_GAUGES:
-                result[metric_name] = float(parts[1])
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Prometheus format: metric{labels} value [timestamp]
+        # We strip labels and just keep the bare metric name + value
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        metric_name = parts[0].rstrip("{").rstrip("}")
+        if metric_name not in _PROMETHEUS_GAUGES:
+            continue
+        try:
+            result[metric_name] = float(parts[1])
+        except ValueError:
+            continue
     return result
 
 
@@ -78,6 +91,10 @@ class EngineScraper:
         self.concurrency = concurrency
         self._task: asyncio.Task[None] | None = None
         self._running = False
+        self._scrapes = 0
+        self._failures = 0
+        self._invalid_events = 0
+        self._warned: set[str] = set()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -96,30 +113,35 @@ class EngineScraper:
             self._task = None
         self._running = False
 
+    def stats(self) -> dict[str, int]:
+        """Return scrape/failure/invalid-event counters for health reporting."""
+
+        return {
+            "scrapes": self._scrapes,
+            "failures": self._failures,
+            "invalid_events": self._invalid_events,
+        }
+
     # -- internals -----------------------------------------------------------
 
     async def _run_loop(self) -> None:
         """Poll ``/metrics`` every second while ``_running`` is True."""
         while self._running:
             try:
-                with contextlib.suppress(Exception):
-                    await self._scrape_one()
-            except Exception:  # noqa: BLE001 - scraper must never break the run
-                pass
+                await self._scrape_one()
+            except asyncio.CancelledError:
+                raise
+            except (OSError, TimeoutError) as exc:
+                self._record_failure(exc)
+            except Exception as exc:  # noqa: BLE001 - log, count, keep running
+                record_invalid_event(self.sink, exc)
+                self._invalid_events += 1
             await asyncio.sleep(1.0)
 
     async def _scrape_one(self) -> None:
         """Fetch ``/metrics``, parse, and emit one event."""
-        try:
-            import urllib.request
-
-            req = urllib.request.Request(self.url)
-            # Add a simple user-agent so simple servers don't 403 us
-            req.add_header("User-Agent", "ahp-telemeta-1.0")
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-        except Exception:  # noqa: BLE001 - network failures must not crash the run
-            return
+        self._scrapes += 1
+        body = self._fetch()
 
         gauges = _parse_prometheus_text(body)
         if not gauges:
@@ -132,21 +154,45 @@ class EngineScraper:
             **gauges,
         }
 
-        # Emit via the shared sink; the sink expects an ``Event`` instance,
-        # so we build a minimal ProtocolEvent with the gathered gauges.
-        from telemetry.models import ProtocolEvent
+        try:
+            event = ProtocolEvent(
+                event_type="engine.metrics",
+                run_id=self.sink.run_id,
+                **event_dict,
+            )
+        except Exception as exc:  # noqa: BLE001 - a malformed event is a bug
+            record_invalid_event(self.sink, exc)
+            self._invalid_events += 1
+            return
 
-        event = ProtocolEvent(
-            event_type="engine.metrics",
-            run_id=self.sink.run_id,
-            **event_dict,
-        )
-        await self.sink.emit(event)
+        try:
+            await safe_emit(self.sink, event)
+        except Exception:  # noqa: BLE001 - safe_emit already logged and counted
+            self._invalid_events += 1
+
+    def _fetch(self) -> str:
+        """Fetch the metrics body; network errors propagate to the loop."""
+        import urllib.request
+
+        req = urllib.request.Request(self.url)
+        # Add a simple user-agent so simple servers don't 403 us
+        req.add_header("User-Agent", "ahp-telemeta-1.0")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    def _record_failure(self, exc: BaseException) -> None:
+        self._failures += 1
+        key = f"failure:{type(exc).__name__}"
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        logger.warning("engine scraper failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
 # Convenience helper: launch scraper from a RunContext
 # ---------------------------------------------------------------------------
+
 
 async def launch_engine_scraper(
     ctx: Any,

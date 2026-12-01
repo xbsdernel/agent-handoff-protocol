@@ -50,6 +50,16 @@ class RecordingSink(EventSink):
         return [event for event in self.events if event.event_type == event_type]
 
 
+class _FailingSink(EventSink):
+    """Sink that always raises an operational failure."""
+
+    async def emit(self, event: Event) -> None:
+        raise RuntimeError("telemetry writer failed")
+
+    async def flush(self) -> None:
+        return None
+
+
 def make_handoff(
     conversation_id: str = "conv-1",
     *,
@@ -428,3 +438,35 @@ def test_invalid_router_config_is_rejected() -> None:
         RouterConfig(max_retries=-1)
     with pytest.raises(ValueError):
         RouterConfig(retry_backoff_s=-1)
+
+
+async def test_router_survives_failed_sink() -> None:
+    """A failed telemetry sink must not break routing or completion."""
+
+    router = InProcessRouter(
+        RouterConfig(ack_timeout_s=1.0),
+        event_sink=_FailingSink(),
+        run_id="run-test",
+    )
+
+    async def triage(message: Any) -> HandoffMessage:
+        return HandoffMessage(
+            conversation_id=message.conversation_id,
+            from_agent="triage",
+            to_agent="billing",
+            goal="Decide the refund",
+            summary="Verified the duplicate charge.",
+        )
+
+    async def billing(message: Any) -> DoneMessage:
+        return make_done(message.conversation_id)
+
+    router.register_agent("triage", triage)
+    router.register_agent("billing", billing)
+
+    try:
+        result = await router.run_workflow(make_handoff(), timeout_s=2.0)
+    finally:
+        await router.stop()
+
+    assert result.final_result == {"decision": "refund", "amount": 20}

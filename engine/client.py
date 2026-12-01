@@ -36,11 +36,13 @@ from urllib.parse import urlparse
 
 import jsonschema
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 
 from engine.interfaces import LLMClient
 from engine.models import EngineName, LLMResult
 from telemetry.interfaces import EventSink
 from telemetry.models import LLMCallEvent
+from telemetry.safe_emit import record_invalid_event, safe_emit
 
 DEFAULT_BASE_URL: Final[str] = "http://127.0.0.1:8000/v1"
 DEFAULT_MODEL: Final[str] = "mock-model"
@@ -408,10 +410,18 @@ class UnifiedLLMClient:
                 model_name=self.model,
                 **fields,
             )
-            await self._event_sink.emit(event)
+        except (ValidationError, TypeError) as exc:
+            # A malformed event is a bug: record it, but never break inference.
+            record_invalid_event(self._event_sink, exc)
+            return
+        try:
+            await safe_emit(self._event_sink, event)
         except asyncio.CancelledError:
             if not suppress_cancellation:
                 raise
+            return
+        except (ValidationError, TypeError):
+            # ``safe_emit`` already logged and counted it; keep inference alive.
             return
         except Exception:  # noqa: BLE001 - telemetry is best-effort
             return

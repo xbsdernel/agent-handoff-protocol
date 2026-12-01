@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -364,6 +365,65 @@ async def test_many_events_queued_when_writer_fails_are_drained() -> None:
     elapsed = time.perf_counter() - started
     assert elapsed < 1.0, f"aclose took {elapsed:.3f}s"
     assert sink._handle is None
+
+
+class _GatedFailingSink(AsyncJSONLEventSink):
+    """Sink that accepts a batch, waits for release, then fails the write."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.release = asyncio.Event()
+
+    async def _write_batch(self, lines: list[str]) -> None:
+        await self.release.wait()
+        raise RuntimeError("simulated write failure")
+
+
+async def test_dropped_counter_after_writer_failure() -> None:
+    """Every accepted-but-unwritten event is counted as dropped."""
+
+    path = _sink_path("dropped_counter")
+    sink = _GatedFailingSink(path, run_id="test-run")
+    await sink.start()
+    for _ in range(5):
+        await sink.emit(LLMCallEvent(event_type="llm_call", run_id="test-run"))
+
+    assert sink.emitted == 5
+    sink.release.set()
+    await asyncio.wait_for(sink._writer, timeout=2.0)
+
+    stats = sink.stats()
+    assert stats["emitted"] == 5
+    assert stats["written"] == 0
+    assert stats["dropped"] == 5
+    assert stats["error_type"] == "RuntimeError"
+    assert "simulated write failure" in str(stats["error_message"])
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
+
+
+async def test_single_warning_per_failure_kind(caplog: pytest.LogCaptureFixture) -> None:
+    """A repeated writer failure logs exactly one warning, not one per event."""
+
+    path = _sink_path("single_warning")
+    sink = _FailingSink(path, run_id="test-run")
+    await sink.start()
+    event = LLMCallEvent(event_type="llm_call", run_id="test-run")
+
+    with caplog.at_level(logging.WARNING, logger="telemetry.sink"):
+        await sink.emit(event)
+        await asyncio.wait_for(sink._writer, timeout=2.0)
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="telemetry writer failed"):
+                await sink.emit(event)
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "telemetry.sink" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "writer failed" in warnings[0].getMessage()
+    await asyncio.wait_for(sink.aclose(), timeout=2.0)
 
 
 # ---------------------------------------------------------------------------
