@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from ahp.models import DoneMessage, DoneStatus, HandoffMessage
 from engine.client import LLMResponseError
 from engine.models import LLMResult
+from harness.agent import BaseAgent
 from harness.workflows.research_fork_join import (
     LEAD_RESEARCH_PROMPT,
     REVIEWER_RESEARCH_PROMPT,
@@ -24,6 +26,7 @@ from harness.workflows.research_fork_join import (
     LeadResearchAgent,
     ResearchForkJoin,
     ResearchPlanError,
+    ResearchRunResult,
     ResearchTask,
     ReviewerAgent,
     load_research_topics,
@@ -82,12 +85,14 @@ class ResearchLLM:
         task: ResearchTask | None = None,
         *,
         barrier: TopicBarrier | None = None,
+        tasks: dict[str, ResearchTask] | None = None,
     ) -> None:
         if role not in {"lead", "topic", "reviewer"}:
             raise ValueError(role)
         self.role = role
         self.task = task
         self.barrier = barrier
+        self.tasks = dict(tasks) if tasks is not None else {}
         self.calls: list[dict[str, Any]] = []
 
     async def chat(
@@ -96,6 +101,9 @@ class ResearchLLM:
         schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
     ) -> LLMResult:
+        if self.tasks:
+            # Force a scheduling point so concurrent runs really interleave.
+            await asyncio.sleep(0)
         self.calls.append(
             {
                 "messages": [dict(message) for message in messages],
@@ -119,9 +127,38 @@ class ResearchLLM:
             raise AssertionError("fake client needs a task")
         return self.task
 
+    def _resolve_task(self, messages: list[dict[str, Any]]) -> ResearchTask:
+        """Resolve the task from the prompt, supporting multi-task concurrency."""
+
+        if self.task is not None:
+            return self.task
+        if not self.tasks:
+            raise AssertionError("fake client needs a task")
+
+        for message in messages:
+            content = str(message.get("content", ""))
+            if message.get("role") == "user" and content.startswith("Research request:"):
+                request = json.loads(content.split("\n", 1)[1])
+                return self.tasks[str(request["facts"]["task_id"])]
+
+        try:
+            incoming = _incoming_payload(messages)
+        except AssertionError:
+            incoming = {}
+        facts = incoming.get("facts") or {}
+        if "task_id" in facts:
+            return self.tasks[str(facts["task_id"])]
+
+        for finding in facts.get("findings", []):
+            for source in finding.get("facts", {}).get("sources", []):
+                for task_id, task in self.tasks.items():
+                    if str(source).startswith(f"source-{task_id}-"):
+                        return task
+        raise AssertionError(f"could not resolve a task from the prompt: {messages!r}")
+
     def _lead(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         _research_request(messages)
-        task = self._task()
+        task = self._resolve_task(messages)
         return {
             "scopes": [
                 {
@@ -147,7 +184,7 @@ class ResearchLLM:
         if self.barrier is not None:
             await self.barrier.wait()
 
-        task = self._task()
+        task = self._resolve_task(messages)
         scope_facts = task.scope_facts[index]
         return {
             "action": "reply",
@@ -173,7 +210,7 @@ class ResearchLLM:
     def _reviewer(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         incoming = _incoming_payload(messages)
         findings = incoming["facts"]["findings"]
-        task = self._task()
+        task = self._resolve_task(messages)
 
         key_facts: list[str] = []
         sources: list[str] = []
@@ -281,10 +318,12 @@ def _make_topic_handoff(
     from_agent: str,
     scope_id: str,
     index: int,
+    *,
+    conversation_id: str = "conv-reviewer",
 ) -> HandoffMessage:
     facts = task.scope_facts[index]
     return HandoffMessage(
-        conversation_id="conv-reviewer",
+        conversation_id=conversation_id,
         from_agent=from_agent,
         to_agent="reviewer_agent",
         goal=f"Report scope {scope_id}",
@@ -359,6 +398,197 @@ async def test_reviewer_reset_clears_buffered_branches() -> None:
     reviewer.reset()
 
     assert reviewer.pending_branches == 0
+
+
+# ---------------------------------------------------------------------------
+# R-06: per-run isolation
+# ---------------------------------------------------------------------------
+
+
+async def test_reviewer_buffer_keyed_by_conversation() -> None:
+    """Two conversations interleaved on one reviewer must join independently."""
+
+    task = _task()
+    reviewer = ReviewerAgent(
+        ResearchLLM("reviewer", task),
+        reply_schema=reviewer_reply_schema(),
+    )
+    captured: list[HandoffMessage] = []
+
+    async def fake_super(self: BaseAgent, message: HandoffMessage) -> None:
+        captured.append(message)
+        return None
+
+    def report(conversation_id: str, from_agent: str, text: str) -> HandoffMessage:
+        return HandoffMessage(
+            conversation_id=conversation_id,
+            from_agent=from_agent,
+            to_agent="reviewer_agent",
+            goal="report",
+            summary=text,
+            facts={"findings": text},
+            expected_output={"findings": "string"},
+        )
+
+    conversation_a = "research-RES-001"
+    conversation_b = "research-RES-002"
+    topic_a, topic_b = TOPIC_AGENT_NAMES
+
+    with patch.object(BaseAgent, "handle_handoff", fake_super):
+        assert await reviewer.handle_handoff(report(conversation_a, topic_a, "A:topic-a")) is None
+        assert await reviewer.handle_handoff(report(conversation_b, topic_a, "B:topic-a")) is None
+        await reviewer.handle_handoff(report(conversation_a, topic_b, "A:topic-b"))
+        assert len(captured) == 1
+        assert [finding["summary"] for finding in captured[0].facts["findings"]] == [
+            "A:topic-a",
+            "A:topic-b",
+        ]
+
+        await reviewer.handle_handoff(report(conversation_b, topic_b, "B:topic-b"))
+
+    assert len(captured) == 2
+    assert [finding["summary"] for finding in captured[1].facts["findings"]] == [
+        "B:topic-a",
+        "B:topic-b",
+    ]
+    assert reviewer.pending_branches == 0
+
+
+async def test_dropped_branch_only_blocks_its_own_conversation() -> None:
+    """A missing branch in one conversation cannot hang another conversation."""
+
+    task = _task()
+    reviewer = ReviewerAgent(
+        ResearchLLM("reviewer", task),
+        reply_schema=reviewer_reply_schema(),
+    )
+    topic_a, topic_b = TOPIC_AGENT_NAMES
+    dropped = "research-RES-001"
+    complete = "research-RES-002"
+
+    assert (
+        await reviewer.handle_handoff(
+            _make_topic_handoff(task, topic_a, "a", 0, conversation_id=dropped)
+        )
+        is None
+    )
+    assert (
+        await reviewer.handle_handoff(
+            _make_topic_handoff(task, topic_a, "a", 0, conversation_id=complete)
+        )
+        is None
+    )
+    done = await reviewer.handle_handoff(
+        _make_topic_handoff(task, topic_b, "b", 1, conversation_id=complete)
+    )
+
+    assert isinstance(done, DoneMessage)
+    # Only the dropped conversation is still waiting for its second branch.
+    assert reviewer.pending_branches == 1
+
+    completed = await reviewer.handle_handoff(
+        _make_topic_handoff(task, topic_b, "b", 1, conversation_id=dropped)
+    )
+    assert isinstance(completed, DoneMessage)
+    assert reviewer.pending_branches == 0
+
+
+async def test_concurrent_runs_do_not_cross_join() -> None:
+    """K concurrent runs on one orchestrator match their sequential results."""
+
+    tasks = [_task(task_id) for task_id in ("RES-001", "RES-002", "RES-003", "RES-004")]
+    by_id = {task.task_id: task for task in tasks}
+    chain = ResearchForkJoin(
+        ResearchLLM("lead", tasks=by_id),
+        ResearchLLM("topic", tasks=by_id),
+        ResearchLLM("topic", tasks=by_id),
+        ResearchLLM("reviewer", tasks=by_id),
+    )
+
+    sequential = [await chain.run_task(task) for task in tasks]
+    concurrent = await asyncio.gather(*(chain.run_task(task) for task in tasks))
+
+    for expected, actual in zip(sequential, concurrent, strict=True):
+        assert actual.done.final_result == expected.done.final_result
+        assert actual.matches_ground_truth
+        assert set(actual.key_facts) == set(actual.task.key_facts)
+
+
+class DroppingTopicLLM(ResearchLLM):
+    """Topic fake that never answers one scope of one task (a dropped branch)."""
+
+    def __init__(
+        self,
+        role: str,
+        tasks: dict[str, ResearchTask],
+        *,
+        drop_task_id: str,
+        drop_scope: str,
+    ) -> None:
+        super().__init__(role, tasks=tasks)
+        self.drop_task_id = drop_task_id
+        self.drop_scope = drop_scope
+
+    async def _topic(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        incoming = _incoming_payload(messages)
+        facts = incoming["facts"]
+        if facts.get("task_id") == self.drop_task_id and facts.get("scope_id") == self.drop_scope:
+            await asyncio.Event().wait()
+        return await super()._topic(messages)
+
+
+async def test_dropped_branch_only_times_out_its_own_run() -> None:
+    """One run's dropped branch times out only that run."""
+
+    good = _task("RES-001")
+    bad = _task("RES-002")
+    by_id = {good.task_id: good, bad.task_id: bad}
+    chain = ResearchForkJoin(
+        ResearchLLM("lead", tasks=by_id),
+        ResearchLLM("topic", tasks=by_id),
+        DroppingTopicLLM(
+            "topic",
+            by_id,
+            drop_task_id=bad.task_id,
+            drop_scope="b",
+        ),
+        ResearchLLM("reviewer", tasks=by_id),
+        timeout_s=0.5,
+    )
+
+    results = await asyncio.gather(
+        chain.run_task(good),
+        chain.run_task(bad),
+        return_exceptions=True,
+    )
+
+    assert isinstance(results[0], ResearchRunResult)
+    assert results[0].matches_ground_truth
+    assert isinstance(results[1], TimeoutError)
+
+
+async def test_twenty_concurrent_runs_match_sequential_baseline() -> None:
+    """Stress: 20 concurrent runs match the sequential baseline."""
+
+    tasks = load_research_topics()[:20]
+    by_id = {task.task_id: task for task in tasks}
+    chain = ResearchForkJoin(
+        ResearchLLM("lead", tasks=by_id),
+        ResearchLLM("topic", tasks=by_id),
+        ResearchLLM("topic", tasks=by_id),
+        ResearchLLM("reviewer", tasks=by_id),
+    )
+
+    sequential = {task.task_id: await chain.run_task(task) for task in tasks}
+    concurrent = await asyncio.wait_for(
+        asyncio.gather(*(chain.run_task(task) for task in tasks)),
+        timeout=30.0,
+    )
+
+    for actual in concurrent:
+        expected = sequential[actual.task.task_id]
+        assert actual.done.final_result == expected.done.final_result
+        assert actual.matches_ground_truth
 
 
 # ---------------------------------------------------------------------------

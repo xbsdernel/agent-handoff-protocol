@@ -51,6 +51,7 @@ EVENT_COLUMNS: Final[dict[str, str]] = {
     "valid_schema": "BOOLEAN",
     "severity": "VARCHAR",
     # LLM call metrics (LLMCallEvent).
+    "agent_name": "VARCHAR",
     "engine_name": "VARCHAR",
     "model_name": "VARCHAR",
     "ttft_ms": "DOUBLE",

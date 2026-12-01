@@ -47,6 +47,7 @@ from ahp.models import (
     NeedInfoMessage,
 )
 from ahp.router import InProcessRouter, RouterConfig
+from engine.client import bind_workflow
 from engine.interfaces import LLMClient
 from harness.agent import BaseAgent, ToolCallRecord
 from harness.tools.base import EMPTY_PARAMETERS, Tool
@@ -634,7 +635,13 @@ class BugFixRunResult:
 
 
 class BugFixLoop:
-    """Orchestrate the triage -> developer <-> tester repair loop."""
+    """Orchestrate the triage -> developer <-> tester repair loop.
+
+    Concurrency guarantee: ``run_report`` may be called concurrently on one
+    ``BugFixLoop``. Every run builds its own sandbox, agents and tester
+    verification history from the immutable configuration held here, so
+    patches and test results never leak between runs.
+    """
 
     def __init__(
         self,
@@ -660,13 +667,18 @@ class BugFixLoop:
         if ack_timeout_s <= 0:
             raise ValueError("ack_timeout_s must be > 0")
 
+        self._triage_llm = triage_llm
+        self._developer_llm = developer_llm
+        self._tester_llm = tester_llm
         self.summary_max_chars = summary_max_chars
         self.max_repair_cycles = max_repair_cycles
         self.timeout_s = timeout_s
         self.max_hops = max_hops
         self.ack_timeout_s = ack_timeout_s
-        self.sandbox = sandbox if sandbox is not None else BugSandbox()
 
+        # Template graph for introspection (``.agents``). Runs never touch it;
+        # they build a fresh sandbox and agent graph per report.
+        self.sandbox = sandbox if sandbox is not None else BugSandbox()
         self.triage = BugTriageAgent(
             triage_llm,
             sandbox=self.sandbox,
@@ -698,12 +710,42 @@ class BugFixLoop:
             "tester_agent": self.tester,
         }
 
-    async def run_report(self, report: BugReport) -> BugFixRunResult:
-        """Run one bug report through the repair loop until ``DONE``."""
+    def _build_agents(
+        self,
+        conversation_id: str,
+        sandbox: BugSandbox,
+    ) -> tuple[BugTriageAgent, DeveloperAgent, TesterAgent]:
+        """Build a fresh, run-scoped agent graph bound to ``conversation_id``."""
 
-        self.sandbox.reset(report)
-        self.tester.reset()
+        return (
+            BugTriageAgent(
+                bind_workflow(self._triage_llm, conversation_id, agent_name="bug_triage_agent"),
+                sandbox=sandbox,
+                reply_schema=triage_reply_schema(self.summary_max_chars),
+            ),
+            DeveloperAgent(
+                bind_workflow(self._developer_llm, conversation_id, agent_name="developer_agent"),
+                sandbox=sandbox,
+                reply_schema=developer_reply_schema(self.summary_max_chars),
+            ),
+            TesterAgent(
+                bind_workflow(self._tester_llm, conversation_id, agent_name="tester_agent"),
+                sandbox=sandbox,
+                reply_schema=tester_reply_schema(self.summary_max_chars),
+                summary_max_chars=self.summary_max_chars,
+            ),
+        )
+
+    async def run_report(self, report: BugReport) -> BugFixRunResult:
+        """Run one bug report through the repair loop until ``DONE``.
+
+        Safe to call concurrently: the sandbox, agents and tester verification
+        history are all created inside this call.
+        """
+
         conversation_id = f"bugfix-{report.task_id}"
+        sandbox = BugSandbox(report)
+        triage, developer, tester = self._build_agents(conversation_id, sandbox)
         messages: list[AHPMessage] = []
         tool_calls: dict[str, list[ToolCallRecord]] = {
             "bug_triage_agent": [],
@@ -726,9 +768,9 @@ class BugFixLoop:
         async def developer_handler(message: AHPMessage) -> AHPMessage:
             nonlocal attempts
             attempts += 1
-            reply = await self.developer.handle_handoff(message)
+            reply = await developer.handle_handoff(message)
             messages.append(reply)
-            tool_calls["developer_agent"].extend(self.developer.tool_calls)
+            tool_calls["developer_agent"].extend(developer.tool_calls)
             return reply
 
         async def tester_handler(message: AHPMessage) -> AHPMessage:
@@ -744,13 +786,14 @@ class BugFixLoop:
                     report,
                     attempts,
                     escalation_reason,
+                    tester,
                 )
                 messages.append(done)
                 return done
             seen_patches.add(signature)
 
-            reply = await self.tester.handle_handoff(message)
-            tool_calls["tester_agent"].extend(self.tester.tool_calls)
+            reply = await tester.handle_handoff(message)
+            tool_calls["tester_agent"].extend(tester.tool_calls)
 
             if isinstance(reply, HandoffMessage) and attempts >= self.max_repair_cycles:
                 escalation_reason = "max_repair_cycles"
@@ -759,6 +802,7 @@ class BugFixLoop:
                     report,
                     attempts,
                     escalation_reason,
+                    tester,
                 )
                 messages.append(done)
                 return done
@@ -770,7 +814,7 @@ class BugFixLoop:
             RouterConfig(max_hops=self.max_hops, ack_timeout_s=self.ack_timeout_s),
             run_id=conversation_id,
         )
-        router.register_agent("bug_triage_agent", wrap("bug_triage_agent", self.triage))
+        router.register_agent("bug_triage_agent", wrap("bug_triage_agent", triage))
         router.register_agent("developer_agent", developer_handler)
         router.register_agent("tester_agent", tester_handler)
 
@@ -787,7 +831,7 @@ class BugFixLoop:
             messages=tuple(messages),
             tool_calls={name: tuple(calls) for name, calls in tool_calls.items()},
             developer_attempts=attempts,
-            tester_runs=len(self.tester.verifications),
+            tester_runs=len(tester.verifications),
             escalation_reason=escalation_reason,
         )
 
@@ -822,8 +866,9 @@ class BugFixLoop:
         report: BugReport,
         attempts: int,
         reason: str,
+        tester: TesterAgent,
     ) -> DoneMessage:
-        verification = self.tester.verifications[-1] if self.tester.verifications else None
+        verification = tester.verifications[-1] if tester.verifications else None
         final_result: dict[str, JsonValue] = {
             "bug_id": report.task_id,
             "outcome": "escalated_unresolved",
@@ -846,7 +891,7 @@ class BugFixLoop:
             ),
             execution_metrics={
                 "developer_attempts": attempts,
-                "tester_runs": len(self.tester.verifications),
+                "tester_runs": len(tester.verifications),
                 "escalation_reason": reason,
             },
             status=DoneStatus.ESCALATED_UNRESOLVED,

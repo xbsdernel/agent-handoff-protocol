@@ -88,6 +88,9 @@ class LLMCallEvent(Event):
     """
 
     event_type: Literal["llm_call"] = "llm_call"
+    #: Which agent issued the call (per-run attribution from R-06). Optional so
+    #: events produced before the field existed still validate.
+    agent_name: str | None = None
     engine_name: str = "unknown"
     model_name: str = "unknown"
     ttft_ms: float = Field(default=0.0, ge=0)

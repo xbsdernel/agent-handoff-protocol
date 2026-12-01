@@ -7,6 +7,7 @@ network, GPU or a real engine.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -108,6 +109,8 @@ class ChainLLM:
         schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
     ) -> LLMResult:
+        # Yield so concurrent runs genuinely interleave inside the fake.
+        await asyncio.sleep(0)
         self.calls.append(
             {
                 "messages": [dict(message) for message in messages],
@@ -547,6 +550,32 @@ async def test_every_dataset_ticket_matches_ground_truth(ticket: SupportTicket) 
         assert result.done.summary
     finally:
         db.close()
+
+
+async def test_concurrent_tickets_isolated(db: SQLiteMockDB) -> None:
+    """Concurrent tickets on one chain match their sequential results."""
+
+    tickets = [_ticket(task_id) for task_id in ("SUP-001", "SUP-002", "SUP-003", "SUP-004")]
+    triage_llm = ChainLLM("triage")
+    billing_llm = ChainLLM("billing")
+    reply_llm = ChainLLM("reply")
+    chain = SupportChain(triage_llm, billing_llm, reply_llm, db=db)
+
+    sequential = [await chain.run_ticket(ticket) for ticket in tickets]
+    concurrent = await asyncio.gather(*(chain.run_ticket(ticket) for ticket in tickets))
+
+    for expected, actual in zip(sequential, concurrent, strict=True):
+        assert actual.done.final_result == expected.done.final_result
+        assert actual.matches_ground_truth
+        assert actual.ticket is expected.ticket
+
+    # Every triage prompt carried the authoritative record of its own ticket,
+    # proving a concurrent run never overwrote the current ticket.
+    for call in triage_llm.calls:
+        record = _ticket_record(call["messages"])
+        incoming = _incoming_payload(call["messages"])
+        assert record is not None
+        assert record["task_id"] == incoming["facts"]["task_id"]
 
 
 # ---------------------------------------------------------------------------

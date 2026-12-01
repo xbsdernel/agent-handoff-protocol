@@ -35,6 +35,7 @@ from ahp.models import (
     NeedInfoMessage,
 )
 from ahp.router import InProcessRouter, RouterConfig
+from engine.client import bind_workflow
 from engine.interfaces import LLMClient
 from harness.agent import BaseAgent, ToolCallRecord
 from harness.tools import SQLiteMockDB, Tool, sqlite_tools
@@ -369,7 +370,15 @@ class SupportRunResult:
 
 
 class SupportChain:
-    """Orchestrate the triage -> billing -> reply support pipeline."""
+    """Orchestrate the triage -> billing -> reply support pipeline.
+
+    Concurrency guarantee: ``run_ticket`` may be called concurrently on one
+    ``SupportChain``. Each run builds its own agents, tools and seeded
+    in-memory database from the immutable configuration held here, so runs
+    never reset or observe another run's database rows or current ticket.
+    ``db=`` is retained for API compatibility and backs only the introspection
+    ``agents`` graph; runs always use an isolated database.
+    """
 
     def __init__(
         self,
@@ -392,13 +401,18 @@ class SupportChain:
         if ack_timeout_s <= 0:
             raise ValueError("ack_timeout_s must be > 0")
 
-        self.db = db if db is not None else SQLiteMockDB()
-        self._owns_db = db is None
+        self._triage_llm = triage_llm
+        self._billing_llm = billing_llm
+        self._reply_llm = reply_llm
         self.summary_max_chars = summary_max_chars
         self.timeout_s = timeout_s
         self.max_hops = max_hops
         self.ack_timeout_s = ack_timeout_s
 
+        # Template graph for introspection (``.agents``). Runs never touch it;
+        # they build a fresh graph with a private database.
+        self.db = db if db is not None else SQLiteMockDB()
+        self._owns_db = db is None
         self.triage = TriageAgent(
             triage_llm,
             db=self.db,
@@ -428,12 +442,41 @@ class SupportChain:
             "reply_agent": self.reply,
         }
 
-    async def run_ticket(self, ticket: SupportTicket) -> SupportRunResult:
-        """Run one ticket through the chain until a ``DONE`` message arrives."""
+    def _build_agents(
+        self,
+        conversation_id: str,
+        db: SQLiteMockDB,
+    ) -> tuple[TriageAgent, BillingAgent, ReplyAgent]:
+        """Build a fresh, run-scoped agent graph bound to ``conversation_id``."""
 
-        self.db.reset()
-        self.triage.ticket = ticket
+        return (
+            TriageAgent(
+                bind_workflow(self._triage_llm, conversation_id, agent_name="triage_agent"),
+                db=db,
+                reply_schema=triage_reply_schema(self.summary_max_chars),
+            ),
+            BillingAgent(
+                bind_workflow(self._billing_llm, conversation_id, agent_name="billing_agent"),
+                db=db,
+                reply_schema=billing_reply_schema(self.summary_max_chars),
+            ),
+            ReplyAgent(
+                bind_workflow(self._reply_llm, conversation_id, agent_name="reply_agent"),
+                reply_schema=reply_reply_schema(self.summary_max_chars),
+            ),
+        )
+
+    async def run_ticket(self, ticket: SupportTicket) -> SupportRunResult:
+        """Run one ticket through the chain until a ``DONE`` message arrives.
+
+        Safe to call concurrently: all mutable state (agents, tools, ticket and
+        database) is created inside this call and discarded afterwards.
+        """
+
         conversation_id = f"support-{ticket.task_id}"
+        db = SQLiteMockDB()
+        triage, billing, reply = self._build_agents(conversation_id, db)
+        triage.ticket = ticket
         messages: list[AHPMessage] = []
         tool_calls: dict[str, list[ToolCallRecord]] = {
             "triage_agent": [],
@@ -459,9 +502,9 @@ class SupportChain:
             RouterConfig(max_hops=self.max_hops, ack_timeout_s=self.ack_timeout_s),
             run_id=conversation_id,
         )
-        router.register_agent("triage_agent", wrap("triage_agent", self.triage))
-        router.register_agent("billing_agent", wrap("billing_agent", self.billing))
-        router.register_agent("reply_agent", wrap("reply_agent", self.reply))
+        router.register_agent("triage_agent", wrap("triage_agent", triage))
+        router.register_agent("billing_agent", wrap("billing_agent", billing))
+        router.register_agent("reply_agent", wrap("reply_agent", reply))
         router.register_agent("customer", customer_handler)
 
         initial = self._initial_handoff(ticket, conversation_id)
@@ -470,6 +513,7 @@ class SupportChain:
             done = await router.run_workflow(initial, timeout_s=self.timeout_s)
         finally:
             await router.stop()
+            db.close()
 
         return SupportRunResult(
             ticket=ticket,
