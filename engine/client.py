@@ -19,10 +19,14 @@ document raises :class:`LLMResponseError` instead of handing bad data to an
 agent.
 
 Each completed call emits one standardized ``llm_call`` telemetry event.
+Calls that fail — including ones cancelled by a workflow timeout — are recorded
+as ``success=False`` with a descriptive ``error`` before the exception is
+re-raised unchanged.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Mapping
@@ -203,7 +207,8 @@ class UnifiedLLMClient:
         usage: Any = None
         finish_reason: str | None = None
         structured_data: dict[str, Any] | None = None
-        failure: Exception | None = None
+        failure: BaseException | None = None
+        completed = False
 
         try:
             request: dict[str, Any] = {
@@ -240,6 +245,12 @@ class UnifiedLLMClient:
             text = "".join(parts)
             if schema is not None:
                 structured_data = self._parse_structured(text, schema)
+            completed = True
+        except asyncio.CancelledError as exc:
+            # BaseException, so ``except Exception`` alone would miss it and
+            # the call would be logged as a success. Record, then re-raise.
+            failure = exc
+            raise
         except Exception as exc:  # noqa: BLE001 - recorded, then re-raised unchanged
             failure = exc
             raise
@@ -262,7 +273,8 @@ class UnifiedLLMClient:
                 else 0.0
             )
             await self._emit_call(
-                success=failure is None,
+                suppress_cancellation=failure is not None,
+                success=completed,
                 ttft_ms=ttft_ms,
                 latency_ms=total_latency_ms,
                 tokens_per_second=tokens_per_second,
@@ -270,7 +282,7 @@ class UnifiedLLMClient:
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
                 finish_reason=finish_reason,
-                error=f"{type(failure).__name__}: {failure}" if failure else None,
+                error=self._error_text(failure) if failure is not None else None,
             )
 
         return LLMResult(
@@ -302,6 +314,13 @@ class UnifiedLLMClient:
     # -- helpers -------------------------------------------------------------
 
     @staticmethod
+    def _error_text(failure: BaseException) -> str:
+        """Describe an exception/cancellation for the telemetry ``error`` field."""
+
+        message = str(failure)
+        return f"{type(failure).__name__}: {message}" if message else type(failure).__name__
+
+    @staticmethod
     def _parse_structured(text: str, schema: Mapping[str, Any]) -> dict[str, Any]:
         """Parse and validate a structured response, or raise ``LLMResponseError``."""
 
@@ -326,21 +345,34 @@ class UnifiedLLMClient:
             ) from exc
         return document
 
-    async def _emit_call(self, **fields: Any) -> None:
-        """Emit one telemetry event; telemetry must never break inference."""
+    async def _emit_call(self, *, suppress_cancellation: bool = False, **fields: Any) -> None:
+        """Emit one telemetry event; telemetry must never break inference.
+
+        The sink's ``emit`` is non-blocking by contract, so awaiting it in a
+        cancelled task's ``finally`` does not delay cancellation noticeably.
+        When the call already failed, a second cancellation delivered while
+        emitting is swallowed so it cannot mask the exception being propagated
+        (``suppress_cancellation``). On the success path there is no original
+        exception to protect, so a cancellation is re-raised and the caller
+        still observes ``CancelledError``.
+        """
 
         if self._event_sink is None:
             return
-        event = LLMCallEvent(
-            run_id=self.run_id,
-            workflow_id=self.workflow_id,
-            event_type="llm_call",
-            engine_name=self.engine_name,
-            model_name=self.model,
-            **fields,
-        )
         try:
+            event = LLMCallEvent(
+                run_id=self.run_id,
+                workflow_id=self.workflow_id,
+                event_type="llm_call",
+                engine_name=self.engine_name,
+                model_name=self.model,
+                **fields,
+            )
             await self._event_sink.emit(event)
+        except asyncio.CancelledError:
+            if not suppress_cancellation:
+                raise
+            return
         except Exception:  # noqa: BLE001 - telemetry is best-effort
             return
 

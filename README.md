@@ -146,7 +146,10 @@ async with UnifiedLLMClient(
 It measures TTFT and total latency client-side with `perf_counter_ns()`, reads
 token counts from streaming usage metadata, validates structured JSON outputs
 (raising `LLMResponseError` for malformed or non-conforming documents) and
-emits one `llm_call` event per request.
+emits one `llm_call` event per request. Failed calls — including ones cancelled
+by a workflow timeout — are recorded with `success=False` and an `error`
+description before the exception is re-raised unchanged; filter on `success`
+before computing latency percentiles.
 
 ### Agent runtime and tools
 
