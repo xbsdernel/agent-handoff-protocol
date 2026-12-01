@@ -41,7 +41,7 @@ from ahp.models import (
     NeedInfoMessage,
 )
 from ahp.router import InProcessRouter, RouterConfig
-from engine.client import LLMResponseError
+from engine.client import LLMResponseError, bind_workflow
 from engine.interfaces import LLMClient
 from harness.agent import BaseAgent
 from harness.workflows.research_schemas import (
@@ -362,16 +362,19 @@ class ReviewerAgent(BaseAgent):
             **kwargs,
         )
         self.expected_branches = expected_branches
-        self._buffer: dict[str, HandoffMessage] = {}
+        # Buffered branches keyed by conversation, then by sender. Keying by
+        # conversation is defense in depth: even if an agent instance were
+        # shared, two runs could never join each other's reports.
+        self._buffer: dict[str, dict[str, HandoffMessage]] = {}
 
     @property
     def pending_branches(self) -> int:
-        """How many topic handoffs are buffered and waiting for the join."""
+        """How many topic handoffs are buffered and waiting for a join."""
 
-        return len(self._buffer)
+        return sum(len(branches) for branches in self._buffer.values())
 
     def reset(self) -> None:
-        """Clear buffered handoffs before a new workflow run."""
+        """Clear buffered handoffs (used only by direct callers/tests)."""
 
         self._buffer.clear()
 
@@ -383,13 +386,14 @@ class ReviewerAgent(BaseAgent):
 
         if not isinstance(message, HandoffMessage):
             raise TypeError("reviewer_agent only accepts HandoffMessage")
-        self._buffer[message.from_agent] = message
-        if len(self._buffer) < self.expected_branches:
+        conversation_id = message.conversation_id
+        branches = self._buffer.setdefault(conversation_id, {})
+        branches[message.from_agent] = message
+        if len(branches) < self.expected_branches:
             return None
 
-        findings = [handoff.model_dump(mode="json") for handoff in self._buffer.values()]
-        conversation_id = message.conversation_id
-        self._buffer.clear()
+        findings = [handoff.model_dump(mode="json") for handoff in branches.values()]
+        del self._buffer[conversation_id]
         combined = HandoffMessage(
             conversation_id=conversation_id,
             from_agent="user",
@@ -463,7 +467,14 @@ class ResearchRunResult:
 
 
 class ResearchForkJoin:
-    """Orchestrate the lead -> parallel researchers -> reviewer workflow."""
+    """Orchestrate the lead -> parallel researchers -> reviewer workflow.
+
+    Concurrency guarantee: ``run_task`` may be called concurrently on one
+    ``ResearchForkJoin``. Every run builds its own agents (including the
+    reviewer join buffer) and router from the immutable configuration held
+    here, so a slow or dropped branch in one run cannot delay or cross-join
+    another run.
+    """
 
     def __init__(
         self,
@@ -486,11 +497,17 @@ class ResearchForkJoin:
         if ack_timeout_s <= 0:
             raise ValueError("ack_timeout_s must be > 0")
 
+        self._lead_llm = lead_llm
+        self._topic_llm_a = topic_llm_a
+        self._topic_llm_b = topic_llm_b
+        self._reviewer_llm = reviewer_llm
         self.summary_max_chars = summary_max_chars
         self.timeout_s = timeout_s
         self.max_hops = max_hops
         self.ack_timeout_s = ack_timeout_s
 
+        # Template graph for introspection (``.agents``). Runs never touch it;
+        # they build a fresh graph per task.
         self.lead = LeadResearchAgent(lead_llm)
         self.topic_a = TopicResearchAgent(
             TOPIC_AGENT_NAMES[0],
@@ -521,18 +538,65 @@ class ResearchForkJoin:
             "reviewer_agent": self.reviewer,
         }
 
-    async def run_task(self, task: ResearchTask) -> ResearchRunResult:
-        """Run one research task through the fork/join chain."""
+    def _build_agents(
+        self,
+        conversation_id: str,
+    ) -> tuple[
+        LeadResearchAgent,
+        TopicResearchAgent,
+        TopicResearchAgent,
+        ReviewerAgent,
+    ]:
+        """Build a fresh, run-scoped agent graph bound to ``conversation_id``."""
 
-        self.reviewer.reset()
+        return (
+            LeadResearchAgent(
+                bind_workflow(self._lead_llm, conversation_id, agent_name="lead_researcher")
+            ),
+            TopicResearchAgent(
+                TOPIC_AGENT_NAMES[0],
+                bind_workflow(
+                    self._topic_llm_a,
+                    conversation_id,
+                    agent_name=TOPIC_AGENT_NAMES[0],
+                ),
+                reply_schema=topic_reply_schema(self.summary_max_chars),
+            ),
+            TopicResearchAgent(
+                TOPIC_AGENT_NAMES[1],
+                bind_workflow(
+                    self._topic_llm_b,
+                    conversation_id,
+                    agent_name=TOPIC_AGENT_NAMES[1],
+                ),
+                reply_schema=topic_reply_schema(self.summary_max_chars),
+            ),
+            ReviewerAgent(
+                bind_workflow(
+                    self._reviewer_llm,
+                    conversation_id,
+                    agent_name="reviewer_agent",
+                ),
+                reply_schema=reviewer_reply_schema(self.summary_max_chars),
+            ),
+        )
+
+    async def run_task(self, task: ResearchTask) -> ResearchRunResult:
+        """Run one research task through the fork/join chain.
+
+        Safe to call concurrently: all mutable state (agents, reviewer join
+        buffer and router) is created inside this call.
+        """
+
         conversation_id = f"research-{task.task_id}"
+        lead, topic_a, topic_b, reviewer = self._build_agents(conversation_id)
         messages: list[AHPMessage] = []
         plans: list[ResearchPlan] = []
 
         async def lead_handler(message: AHPMessage) -> None:
             if not isinstance(message, HandoffMessage):
                 raise TypeError("lead_researcher only accepts HandoffMessage")
-            plan = await self.lead.plan(message)
+            plan = await lead.plan(message)
             plans.append(plan)
             handoffs = self._topic_handoffs(task, plan, conversation_id)
             messages.extend(handoffs)
@@ -553,9 +617,9 @@ class ResearchForkJoin:
             run_id=conversation_id,
         )
         router.register_agent("lead_researcher", lead_handler)
-        router.register_agent(TOPIC_AGENT_NAMES[0], wrap(self.topic_a))
-        router.register_agent(TOPIC_AGENT_NAMES[1], wrap(self.topic_b))
-        router.register_agent("reviewer_agent", wrap(self.reviewer))
+        router.register_agent(TOPIC_AGENT_NAMES[0], wrap(topic_a))
+        router.register_agent(TOPIC_AGENT_NAMES[1], wrap(topic_b))
+        router.register_agent("reviewer_agent", wrap(reviewer))
 
         initial = self._initial_handoff(task, conversation_id)
         messages.append(initial)

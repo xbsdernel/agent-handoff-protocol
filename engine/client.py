@@ -27,6 +27,7 @@ re-raised unchanged.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import time
 from collections.abc import Mapping
@@ -36,6 +37,7 @@ from urllib.parse import urlparse
 import jsonschema
 from openai import AsyncOpenAI
 
+from engine.interfaces import LLMClient
 from engine.models import EngineName, LLMResult
 from telemetry.interfaces import EventSink
 from telemetry.models import LLMCallEvent
@@ -149,6 +151,7 @@ class UnifiedLLMClient:
         event_sink: EventSink | None = None,
         run_id: str = "run",
         workflow_id: str | None = None,
+        agent_name: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_retries: int = 0,
         include_usage: bool = True,
@@ -173,6 +176,7 @@ class UnifiedLLMClient:
         )
         self.run_id = run_id
         self.workflow_id = workflow_id
+        self.agent_name = agent_name
         self.timeout_s = timeout_s
         self.include_usage = include_usage
         self.schema_mode: SchemaMode = schema_mode
@@ -195,8 +199,15 @@ class UnifiedLLMClient:
         messages: list[dict[str, Any]],
         schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
+        *,
+        workflow_id: str | None = None,
     ) -> LLMResult:
-        """Stream one completion and return text, usage and timing metadata."""
+        """Stream one completion and return text, usage and timing metadata.
+
+        ``workflow_id`` optionally overrides the instance default for the
+        telemetry event emitted by this call. It is keyword-only and optional,
+        so every existing ``LLMClient`` implementation keeps working.
+        """
 
         if not messages:
             raise ValueError("messages must not be empty")
@@ -274,6 +285,7 @@ class UnifiedLLMClient:
             )
             await self._emit_call(
                 suppress_cancellation=failure is not None,
+                workflow_id=workflow_id,
                 success=completed,
                 ttft_ms=ttft_ms,
                 latency_ms=total_latency_ms,
@@ -298,6 +310,27 @@ class UnifiedLLMClient:
             model_name=self.model,
             finish_reason=finish_reason,
         )
+
+    def with_workflow(
+        self,
+        workflow_id: str,
+        *,
+        agent_name: str | None = None,
+    ) -> UnifiedLLMClient:
+        """Return a lightweight per-run view of this client.
+
+        The view shares the underlying ``AsyncOpenAI`` HTTP client and event
+        sink but stamps ``workflow_id`` / ``agent_name`` on every event it
+        emits, so concurrent runs can share one connection pool without
+        mis-attributing their telemetry. Closing the view is a no-op; the
+        owning client remains responsible for closing the shared HTTP client.
+        """
+
+        view = copy.copy(self)
+        view.workflow_id = workflow_id
+        view.agent_name = agent_name
+        view._owns_client = False
+        return view
 
     async def aclose(self) -> None:
         """Close the async HTTP client if this instance created it."""
@@ -345,7 +378,13 @@ class UnifiedLLMClient:
             ) from exc
         return document
 
-    async def _emit_call(self, *, suppress_cancellation: bool = False, **fields: Any) -> None:
+    async def _emit_call(
+        self,
+        *,
+        suppress_cancellation: bool = False,
+        workflow_id: str | None = None,
+        **fields: Any,
+    ) -> None:
         """Emit one telemetry event; telemetry must never break inference.
 
         The sink's ``emit`` is non-blocking by contract, so awaiting it in a
@@ -362,7 +401,8 @@ class UnifiedLLMClient:
         try:
             event = LLMCallEvent(
                 run_id=self.run_id,
-                workflow_id=self.workflow_id,
+                workflow_id=workflow_id if workflow_id is not None else self.workflow_id,
+                agent_name=self.agent_name,
                 event_type="llm_call",
                 engine_name=self.engine_name,
                 model_name=self.model,
@@ -377,6 +417,25 @@ class UnifiedLLMClient:
             return
 
 
+def bind_workflow(
+    llm: LLMClient,
+    workflow_id: str,
+    *,
+    agent_name: str | None = None,
+) -> LLMClient:
+    """Bind ``workflow_id`` / ``agent_name`` to a client for one workflow run.
+
+    :class:`UnifiedLLMClient` instances return a lightweight view sharing the
+    HTTP client (see :meth:`UnifiedLLMClient.with_workflow`). Any other
+    ``LLMClient`` (including test fakes) is returned unchanged, so this helper
+    never requires new ``chat`` parameters from third-party implementations.
+    """
+
+    if isinstance(llm, UnifiedLLMClient):
+        return llm.with_workflow(workflow_id, agent_name=agent_name)
+    return llm
+
+
 __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
@@ -386,6 +445,7 @@ __all__ = [
     "LLMResponseError",
     "SchemaMode",
     "UnifiedLLMClient",
+    "bind_workflow",
     "build_response_format",
     "infer_engine_name",
 ]

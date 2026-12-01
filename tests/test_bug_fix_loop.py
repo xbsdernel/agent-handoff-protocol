@@ -8,6 +8,7 @@ without an external model.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -60,11 +61,19 @@ def _incoming_payload(messages: list[dict[str, Any]]) -> dict[str, Any]:
 class BugLLM:
     """Prompt-driven fake that plays one role in the repair loop."""
 
-    def __init__(self, role: str, report: BugReport | None = None) -> None:
+    def __init__(
+        self,
+        role: str,
+        report: BugReport | None = None,
+        *,
+        reports: dict[str, BugReport] | None = None,
+    ) -> None:
         if role not in {"triage", "developer", "tester"}:
             raise ValueError(role)
         self.role = role
         self.report = report
+        self.reports = dict(reports) if reports is not None else {}
+        self._attempt_counts: dict[str, int] = {}
         self.calls: list[dict[str, Any]] = []
 
     async def chat(
@@ -73,6 +82,9 @@ class BugLLM:
         schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
     ) -> LLMResult:
+        if self.reports:
+            # Force a scheduling point so concurrent runs really interleave.
+            await asyncio.sleep(0)
         self.calls.append(
             {
                 "messages": [dict(message) for message in messages],
@@ -96,10 +108,22 @@ class BugLLM:
             raise AssertionError("fake client needs a report")
         return self.report
 
+    def _resolve_report(self, messages: list[dict[str, Any]]) -> BugReport:
+        """Resolve the report from the prompt, supporting concurrent runs."""
+
+        if self.report is not None:
+            return self.report
+        if not self.reports:
+            raise AssertionError("fake client needs a report")
+        incoming = _incoming_payload(messages)
+        facts = incoming.get("facts") or {}
+        task_id = facts.get("bug_id") or facts.get("task_id")
+        return self.reports[str(task_id)]
+
     def _triage(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         incoming = _incoming_payload(messages)
         facts = incoming["facts"]
-        report = self._report()
+        report = self._resolve_report(messages)
         return {
             "action": "reply",
             "reply": {
@@ -123,8 +147,10 @@ class BugLLM:
     def _developer(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         incoming = _incoming_payload(messages)
         facts = incoming["facts"]
-        report = self._report()
-        index = min(len(self.calls) - 1, len(report.patches) - 1)
+        report = self._resolve_report(messages)
+        attempt = self._attempt_counts.get(report.task_id, 0)
+        self._attempt_counts[report.task_id] = attempt + 1
+        index = min(attempt, len(report.patches) - 1)
         patch = report.patches[index]
         return {
             "action": "reply",
@@ -146,7 +172,7 @@ class BugLLM:
     def _tester(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         incoming = _incoming_payload(messages)
         facts = incoming["facts"]
-        report = self._report()
+        report = self._resolve_report(messages)
         verification = facts["verification"]
         attempt = int(facts.get("attempt", verification.get("attempt", 1)))
         patch = facts.get("patch", [])
@@ -272,6 +298,26 @@ async def test_multi_cycle_fix_bounces_between_developer_and_tester() -> None:
     assert len(tester.calls) == 2
     assert len(developer.calls) == 2
     assert result.tester_handoffs[0].facts["failing_tests"] == ["test_area_circle"]
+
+
+async def test_concurrent_reports_isolated() -> None:
+    """Concurrent reports on one loop match their sequential results."""
+
+    reports = load_bug_reports()[:4]
+    by_id = {report.task_id: report for report in reports}
+    loop = BugFixLoop(
+        BugLLM("triage", reports=by_id),
+        BugLLM("developer", reports=by_id),
+        BugLLM("tester", reports=by_id),
+    )
+
+    sequential = [await loop.run_report(report) for report in reports]
+    concurrent = await asyncio.gather(*(loop.run_report(report) for report in reports))
+
+    for expected, actual in zip(sequential, concurrent, strict=True):
+        assert actual.done.final_result == expected.done.final_result
+        assert actual.matches_ground_truth
+        assert actual.tester_runs == expected.tester_runs
 
 
 async def test_max_repair_cycles_hard_terminates() -> None:

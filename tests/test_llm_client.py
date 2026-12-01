@@ -332,6 +332,38 @@ async def test_successful_call_emits_one_llm_call_event() -> None:
     assert event.finish_reason == "stop"
 
 
+async def test_workflow_id_attribution_under_shared_client() -> None:
+    """Per-run views of one client stamp distinct workflow ids and agent names."""
+
+    sink = RecordingSink()
+    client = make_client(event_sink=sink, run_id="run-shared")
+    view_a = client.with_workflow("workflow-a", agent_name="agent-a")
+    view_b = client.with_workflow("workflow-b", agent_name="agent-b")
+
+    try:
+        await asyncio.gather(
+            view_a.chat([{"role": "user", "content": "one"}]),
+            view_b.chat([{"role": "user", "content": "two"}]),
+        )
+
+        assert {event.workflow_id for event in sink.events} == {"workflow-a", "workflow-b"}
+        assert {event.agent_name for event in sink.events} == {"agent-a", "agent-b"}
+        assert all(isinstance(event, LLMCallEvent) for event in sink.events)
+
+        # A per-call override wins over the instance default.
+        await client.chat([{"role": "user", "content": "three"}], workflow_id="workflow-c")
+        assert sink.events[-1].workflow_id == "workflow-c"
+
+        # Closing a view must not close the shared HTTP client.
+        await view_a.aclose()
+        await view_b.aclose()
+        result = await client.chat([{"role": "user", "content": "still alive"}])
+        assert result.text
+        assert sink.events[-1].workflow_id is None
+    finally:
+        await client.aclose()
+
+
 async def test_failed_call_emits_an_error_event_and_reraises() -> None:
     sink = RecordingSink()
     client = make_client(MockServerConfig(error_status=500), event_sink=sink)
