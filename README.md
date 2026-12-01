@@ -303,6 +303,26 @@ The queue is unbounded by default (no-drop guarantee); pass `max_queue_size` to
 opt into cooperative backpressure. `flush` waits until every accepted event has
 been written and flushed to disk. `aclose` stops the writer and closes the file.
 
+#### Telemetry failure policy (fail-open with accounting)
+
+Telemetry must never break inference, routing or a background collector, but
+data loss must be visible. The policy lives in `telemetry/safe_emit.py`:
+
+- **Operational sink failures** (a failed writer raising `RuntimeError`, or an
+  `OSError`) are swallowed by `safe_emit`. The sink counts the lost events
+  (`dropped`), exposes `stats()` (emitted, written, dropped, pending,
+  invalid_events, error type/message) and logs one rate-limited `WARNING` per
+  failure kind.
+- **Programming errors** (`ValidationError`, `TypeError`, …) are not hidden:
+  they are logged at `ERROR` with a traceback, counted as `invalid_events` and
+  re-raised. Hot-path callers (LLM client, router) catch them after accounting
+  so the run keeps going; background collectors log, count and continue.
+- The engine scraper and GPU sampler use the same helper and expose their own
+  `stats()` counters; no bare `except Exception: pass` remains in `telemetry/`.
+
+The composition layer (R-08) writes `telemetry_health.json` per run from these
+counters and flags runs that dropped events.
+
 `telemetry/run_context.py` provides `RunContext` for standardized run-directory
 layout:
 

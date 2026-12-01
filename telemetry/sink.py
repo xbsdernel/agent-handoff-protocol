@@ -14,12 +14,15 @@ cooperative backpressure instead.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final
 
 from telemetry.interfaces import Event, EventSink
+
+logger = logging.getLogger(__name__)
 
 _STOP: Final[object] = object()
 
@@ -64,6 +67,9 @@ class AsyncJSONLEventSink(EventSink):
         self._error: BaseException | None = None
         self._emitted = 0
         self._written = 0
+        self._dropped = 0
+        self._invalid_events = 0
+        self._warned: set[str] = set()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -88,19 +94,28 @@ class AsyncJSONLEventSink(EventSink):
         )
 
     async def emit(self, event: Event) -> None:
-        """Queue ``event`` without touching the filesystem."""
+        """Queue ``event`` without touching the filesystem.
+
+        Rejected events are counted as ``dropped``. A closed sink logs one
+        warning per sink instance; a writer failure was already logged by the
+        background writer, so it is not logged per event.
+        """
 
         if self._closed:
+            self._dropped += 1
+            self._warn_once("closed", "telemetry sink is closed; dropping event")
             raise RuntimeError("telemetry sink is closed")
         if self._error is not None:
+            self._dropped += 1
             raise RuntimeError("telemetry writer failed") from self._error
         if not isinstance(event, Event):
+            self.note_invalid_event()
             raise TypeError(f"event must be an Event, got {type(event).__name__}")
         await self.start()
         await self._queue.put(event)
         if self._error is not None:
             # The writer may have failed while a bounded queue blocked us.
-            # Drop the item we just queued so a later flush() cannot hang.
+            # Drain (and count) the item we just queued so flush() cannot hang.
             self._drain_queue()
             raise RuntimeError("telemetry writer failed") from self._error
         self._emitted += 1
@@ -162,53 +177,64 @@ class AsyncJSONLEventSink(EventSink):
     # -- writer --------------------------------------------------------------
 
     async def _run_writer(self) -> None:
-        try:
-            while True:
+        while True:
+            try:
                 item = await self._queue.get()
-                if item is _STOP:
-                    self._queue.task_done()
-                    return
+            except asyncio.CancelledError:
+                raise
 
-                batch: list[Event] = [item]  # type: ignore[list-item]
-                stop = False
-                while True:
-                    try:
-                        following = self._queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    if following is _STOP:
-                        self._queue.task_done()
-                        stop = True
-                        break
-                    batch.append(following)  # type: ignore[arg-type]
+            if item is _STOP:
+                self._queue.task_done()
+                return
 
+            batch: list[Event] = [item]  # type: ignore[list-item]
+            stop = False
+            while True:
                 try:
-                    lines = [event.model_dump_json() for event in batch]
-                    await self._write_batch(lines)
-                    self._written += len(batch)
-                finally:
-                    for _ in batch:
-                        self._queue.task_done()
+                    following = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if following is _STOP:
+                    self._queue.task_done()
+                    stop = True
+                    break
+                batch.append(following)  # type: ignore[arg-type]
 
-                if stop:
-                    return
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:  # noqa: BLE001 - surfaced through flush()
-            self._error = exc
-            # The stop sentinel may already have been consumed into this
-            # batch (``stop=True`` above). Waiting for another one would hang
-            # forever, so discard whatever is queued and exit immediately.
-            self._drain_queue()
+            try:
+                lines = [event.model_dump_json() for event in batch]
+                await self._write_batch(lines)
+                self._written += len(batch)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - surfaced through flush()
+                self._error = exc
+                self._dropped += len(batch)
+                self._warn_once(
+                    "writer",
+                    f"telemetry writer failed; {len(batch)} event(s) dropped: {exc}",
+                )
+                # The stop sentinel may already have been consumed into this
+                # batch (``stop=True`` above). Waiting for another one would
+                # hang forever, so discard whatever is queued and exit.
+                self._drain_queue()
+                return
+            finally:
+                for _ in batch:
+                    self._queue.task_done()
+
+            if stop:
+                return
 
     def _drain_queue(self) -> None:
-        """Discard queued items without blocking, marking each as done."""
+        """Discard queued items without blocking, counting dropped events."""
 
         while True:
             try:
-                self._queue.get_nowait()
+                item = self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 return
+            if item is not _STOP:
+                self._dropped += 1
             self._queue.task_done()
 
     async def _write_batch(self, lines: list[str]) -> None:
@@ -259,13 +285,44 @@ class AsyncJSONLEventSink(EventSink):
         return self._error
 
     @property
-    def stats(self) -> dict[str, int | bool]:
+    def dropped(self) -> int:
+        """Events accepted but never persisted (or rejected after failure)."""
+
+        return self._dropped
+
+    @property
+    def invalid_events(self) -> int:
+        """Events rejected because they were not valid ``Event`` instances."""
+
+        return self._invalid_events
+
+    def note_invalid_event(self) -> None:
+        """Count a programming error detected by :mod:`telemetry.safe_emit`."""
+
+        self._invalid_events += 1
+
+    def stats(self) -> dict[str, Any]:
+        """Return the sink's accounting counters and failure details."""
+
+        error = self._error
         return {
             "emitted": self._emitted,
             "written": self._written,
+            "dropped": self._dropped,
             "pending": self.pending,
+            "invalid_events": self._invalid_events,
             "closed": self._closed,
+            "error_type": type(error).__name__ if error is not None else None,
+            "error_message": str(error) if error is not None else None,
         }
+
+    def _warn_once(self, kind: str, message: str) -> None:
+        """Log at most one WARNING per distinct failure kind for this sink."""
+
+        if kind in self._warned:
+            return
+        self._warned.add(kind)
+        logger.warning("%s", message)
 
 
 __all__ = ["AsyncJSONLEventSink"]

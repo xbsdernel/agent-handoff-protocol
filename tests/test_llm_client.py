@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,6 +28,7 @@ from engine.client import (
 from engine.interfaces import LLMClient
 from engine.mock_server import MockServerConfig, create_app
 from telemetry.interfaces import Event, EventSink
+from telemetry.sink import AsyncJSONLEventSink
 
 
 class RecordingSink(EventSink):
@@ -37,6 +40,13 @@ class RecordingSink(EventSink):
 
     async def flush(self) -> None:
         return None
+
+
+class FailingWriterSink(AsyncJSONLEventSink):
+    """Sink whose background writer always fails (simulated disk failure)."""
+
+    async def _write_batch(self, lines: list[str]) -> None:
+        raise RuntimeError("simulated write failure")
 
 
 def make_client(
@@ -361,6 +371,37 @@ async def test_workflow_id_attribution_under_shared_client() -> None:
         assert result.text
         assert sink.events[-1].workflow_id is None
     finally:
+        await client.aclose()
+
+
+async def test_client_survives_failed_sink_and_logs_once(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed sink never breaks ``chat`` and logs one warning, not per call."""
+
+    sink = FailingWriterSink(tmp_path / "events.jsonl", run_id="run-1")
+    client = make_client(event_sink=sink)
+    try:
+        with caplog.at_level(logging.WARNING, logger="telemetry.sink"):
+            first = await client.chat([{"role": "user", "content": "one"}])
+            assert first.text
+            await asyncio.wait_for(sink._writer, timeout=2.0)
+
+            # Subsequent calls hit the already-failed writer; they must still work.
+            second = await client.chat([{"role": "user", "content": "two"}])
+            assert second.text
+
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "telemetry.sink" and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert "writer failed" in warnings[0].getMessage()
+        assert sink.stats()["dropped"] >= 1
+    finally:
+        await asyncio.wait_for(sink.aclose(), timeout=2.0)
         await client.aclose()
 
 
