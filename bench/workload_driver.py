@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Closed-loop runner
 # ---------------------------------------------------------------------------
 
+
 async def run_closed_loop(
     workflow_fn: Callable[[int], asyncio.Future],
     tasks: list[int],
@@ -77,9 +78,7 @@ async def run_closed_loop(
         try:
             async with asyncio.Semaphore(concurrency):
                 # Execute workflow
-                result = await asyncio.wait_for(
-                    workflow_fn(task_id), timeout=60.0
-                )
+                result = await asyncio.wait_for(workflow_fn(task_id), timeout=60.0)
                 results[task_id] = result
         except TimeoutError:
             results[task_id] = {"status": "TIMEOUT_ABORT", "task_id": task_id}
@@ -124,8 +123,42 @@ async def run_closed_loop(
 
 
 # ---------------------------------------------------------------------------
-# Open-loop runner (Poisson arrival process)
+# Open-loop runner (cumulative Poisson arrival process)
 # ---------------------------------------------------------------------------
+
+
+def poisson_arrival_offsets(
+    n: int,
+    lam: float,
+    seed: int | None = None,
+) -> list[float]:
+    """Return cumulative Poisson arrival offsets for ``n`` events at rate ``lam``.
+
+    The gap between successive arrivals is ``Exp(lam)``, i.e.
+    ``-ln(1 - U) / lam`` with ``U ~ Uniform(0, 1)``; arrival *times* are the
+    running sum of those gaps. ``1 - U`` lies in ``(0, 1]``, so ``log(0)`` can
+    never be evaluated even when the RNG returns exactly ``0.0``.
+
+    The result is a pure function of ``(n, lam, seed)``: identical seeds produce
+    identical schedules independent of workflow execution or engine timing.
+    Offsets are non-decreasing and the first offset is the first arrival time
+    (not zero).
+    """
+
+    if n < 0:
+        raise ValueError("n must be >= 0")
+    if lam <= 0:
+        raise ValueError("lam must be > 0")
+
+    rng = random.Random(seed)
+    offsets: list[float] = []
+    total = 0.0
+    for _ in range(n):
+        uniform = 1.0 - rng.random()
+        total += -math.log(uniform) / lam
+        offsets.append(total)
+    return offsets
+
 
 async def run_open_loop(
     workflow_fn: Callable[[int], asyncio.Future],
@@ -134,11 +167,16 @@ async def run_open_loop(
     seed: int | None = None,
     max_tasks: int | None = None,
     max_time_s: float | None = None,
+    *,
+    on_dispatch: Callable[[int, float], None] | None = None,
 ) -> list[Any]:
-    """Dispatch tasks according to a Poisson process (exponential inter-arrival).
+    """Dispatch tasks according to a cumulative Poisson process.
 
-    The inter-arrival time between successive task dispatches is
-    ``-ln(U) / λ`` where ``U ~ Uniform(0, 1)``.
+    Task ``k`` is dispatched at ``start + t_k``, where ``t_k`` is the running
+    sum of independent ``Exp(arrival_rate_lambda)`` gaps produced by
+    :func:`poisson_arrival_offsets`. Scheduling is absolute, so a slow dispatch
+    does not compound drift, and a single scheduler coroutine dispatches tasks
+    (no idle worker per task).
 
     Parameters
     ----------
@@ -149,17 +187,26 @@ async def run_open_loop(
     arrival_rate_lambda:
         Poisson rate λ (events per second).
     seed:
-        optional random seed for reproducibility.
+        optional random seed for a reproducible arrival schedule.
     max_tasks:
-        stop after this many completed tasks.
+        if provided, dispatch at most ``min(max_tasks, len(tasks))`` tasks.
     max_time_s:
-        stop the entire run after this many seconds.
+        if provided, no task is dispatched at or after this many seconds from
+        the start. In-flight tasks are cancelled at the deadline, marked
+        ``{"status": "ABORTED", "task_id": ...}`` and awaited; the call returns
+        normally with partial results.
+    on_dispatch:
+        optional callback ``on_dispatch(index, offset_s)`` invoked when a task
+        is dispatched, useful for recording the realised schedule.
 
     Returns
     -------
     results:
-        list of results ordered by task submission order.
+        list aligned with ``tasks``: completed tasks hold their result,
+        cancelled/in-flight tasks hold an ``ABORTED`` marker, and tasks that
+        were never dispatched remain ``None``.
     """
+
     if arrival_rate_lambda <= 0:
         raise ValueError("arrival_rate_lambda must be > 0")
     if max_tasks is not None and max_tasks < 1:
@@ -167,76 +214,79 @@ async def run_open_loop(
     if max_time_s is not None and max_time_s <= 0:
         raise ValueError("max_time_s must be > 0")
 
-    rng = random.Random(seed)
     results: list[Any] = [None] * len(tasks)
-    completed = 0
-    start_time = asyncio.get_event_loop().time()
-    error: str | None = None
+    if not tasks:
+        return results
 
-    # Dispatch events - each task waits on its own event
-    dispatch_events: list[asyncio.Event] = [asyncio.Event() for _ in tasks]
-    # Global stop signal for max_tasks
-    stop_event = asyncio.Event()
+    dispatch_count = len(tasks)
+    if max_tasks is not None:
+        dispatch_count = min(len(tasks), max_tasks)
+    offsets = poisson_arrival_offsets(dispatch_count, arrival_rate_lambda, seed)
 
-    async def _worker(idx: int, task_id: int) -> None:
-        nonlocal completed, error
-        # Wait for our dispatch event
-        await dispatch_events[idx].wait()
-        # If stop_event set before we start, skip this task
-        if stop_event.is_set():
-            return
+    loop = asyncio.get_running_loop()
+    start_time = loop.time()
+    deadline = None if max_time_s is None else start_time + max_time_s
+
+    workers: dict[int, asyncio.Task[None]] = {}
+
+    async def _worker(index: int, task_id: int) -> None:
         try:
-            result = await asyncio.wait_for(
-                workflow_fn(task_id), timeout=60.0
-            )
-            results[task_id] = result
+            result = await asyncio.wait_for(workflow_fn(task_id), timeout=60.0)
+            results[index] = result
         except TimeoutError:
-            results[task_id] = {"status": "TIMEOUT_ABORT", "task_id": task_id}
-            error = error or "TIMEOUT_ABORT"
+            results[index] = {"status": "TIMEOUT_ABORT", "task_id": task_id}
+        except asyncio.CancelledError:
+            results[index] = {"status": "ABORTED", "task_id": task_id}
+            raise
         except Exception as exc:  # noqa: BLE001 - workflow errors are non-fatal
-            results[task_id] = {"status": "ERROR", "task_id": task_id, "error": str(exc)}
-            error = error or str(exc)
-        finally:
-            nonlocal completed
-            completed += 1
-            if max_tasks is not None and completed >= max_tasks and not stop_event.is_set():
-                stop_event.set()
+            results[index] = {
+                "status": "ERROR",
+                "task_id": task_id,
+                "error": str(exc),
+            }
 
-    launch_futures: list[asyncio.Task[None]] = []
-
-    # Schedule dispatch times with exponential inter-arrival delays
-    for i, task_id in enumerate(tasks):
-        # Stop dispatching if max_tasks already reached
-        if max_tasks is not None and (i + 1) >= max_tasks:
-            break
-        # Stop if max_time_s exceeded
-        if max_time_s is not None:
-            elapsed = asyncio.get_event_loop().time() - start_time
-            if elapsed >= max_time_s:
+    try:
+        for index in range(dispatch_count):
+            target = start_time + offsets[index]
+            if deadline is not None and target >= deadline:
                 break
+            delay = target - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if deadline is not None and loop.time() >= deadline:
+                break
+            if on_dispatch is not None:
+                on_dispatch(index, offsets[index])
+            workers[index] = asyncio.create_task(_worker(index, tasks[index]))
 
-        u = rng.random()
-        inter_arrival = -math.log(u) / arrival_rate_lambda
-        # Schedule the event to fire after inter_arrival seconds
-        asyncio.get_event_loop().call_later(
-            inter_arrival, lambda i=i: dispatch_events[i].set()
-        )
-        launch_futures.append(asyncio.create_task(_worker(i, task_id)))
-
-    # Wait for all launched workers to complete
-    if max_time_s is not None:
-        elapsed = asyncio.get_event_loop().time() - start_time
-        if elapsed < max_time_s:
-            remaining = max_time_s - elapsed
-            await asyncio.wait_for(
-                asyncio.gather(*launch_futures, return_exceptions=True),
-                timeout=remaining,
-            )
+        if deadline is None:
+            if workers:
+                await asyncio.gather(*workers.values(), return_exceptions=True)
         else:
-            for f in launch_futures:
-                if not f.done():
-                    f.cancel()
-    else:
-        await asyncio.gather(*launch_futures, return_exceptions=True)
+            remaining = deadline - loop.time()
+            pending: set[asyncio.Task[None]] = set()
+            if workers:
+                if remaining > 0:
+                    _, pending = await asyncio.wait(workers.values(), timeout=remaining)
+                else:
+                    pending = set(workers.values())
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                # A task cancelled before its coroutine started never runs the
+                # ``except CancelledError`` body; mark it aborted explicitly.
+                for index, task in workers.items():
+                    if task in pending and task.cancelled() and results[index] is None:
+                        results[index] = {
+                            "status": "ABORTED",
+                            "task_id": tasks[index],
+                        }
+    except asyncio.CancelledError:
+        for task in workers.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*workers.values(), return_exceptions=True)
+        raise
 
     return results
