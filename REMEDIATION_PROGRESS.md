@@ -1,6 +1,6 @@
 # Audit Remediation Progress
 
-**Base:** `main` @ `69ab771` (P0 via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`; P1 Wave 2 via [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) @ `69ab771`).
+**Base:** `main` @ `b0d5eee` (P0 via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`; P1 Wave 2 via [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) @ `69ab771`; P1 Wave 3 via [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) @ `b0d5eee`).
 **Scope:** P0 complete. P1 in progress. R-10 and R-23 remain paused pending real engines / Docker / GPU / image tags.
 
 ## Progress (P1)
@@ -11,17 +11,17 @@
 | R-16 | P1 | **Done (closed)** | `p1/wave-1-bench-driver` | [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) | `tests/test_workload_driver.py` — max_tasks/max_time tests | `6bd9bd6` |
 | R-04 | P1 | **Done (closed #29)** | — | — | `tests/test_telemetry_sink.py` | pre-existing (`3a651f8`) |
 | R-12 | P1 | **Done (closed)** | `p1/wave-2-duckdb-pipeline` | [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) | `tests/test_duckdb_pipeline.py` — 9 passed; 100k in 0.509 s | `69ab771` |
-| R-06 | P1 | Planned (Wave 3) | — | — | — | — |
+| R-06 | P1 | **Done (closed)** | `p1/wave-3-workflow-isolation` | [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) | targeted 183 passed; full suite 518 | `b0d5eee` |
 | R-08 | P1 | Blocked on R-07 (P2) | — | — | — | — |
 | R-09 | P1 | Blocked on R-07, R-08 | — | — | — | — |
 | R-11 | P1 | Blocked on R-07, R-08 | — | — | — | — |
 | R-13 | P1 | Blocked on R-08 (R-12 done) | — | — | — | — |
 | R-14 | P1 | Blocked on R-08 | — | — | — | — |
 | R-19 | P1 | Blocked on R-02, R-17 (P2) | — | — | — | — |
-| R-20 | P1 | Blocked on R-02 (P2), R-06 | — | — | — | — |
+| R-20 | P1 | Blocked on R-02 (P2) | — | — | — | — |
 | R-21 | P1 | Blocked on R-08…R-17 | — | — | — | — |
-| R-22 | P1 | Blocked on R-06, R-08, R-14 | — | — | — | — |
-| R-24 | P1 | Blocked on R-06…R-22 | — | — | — | — |
+| R-22 | P1 | Blocked on R-08, R-14 | — | — | — | — |
+| R-24 | P1 | Blocked on R-13, R-14, R-21, R-22 | — | — | — | — |
 | R-10 | P2 | **Paused (unverified)** | — | — | — | — |
 | R-23 | P2 | **Paused (unverified)** | — | — | — | — |
 
@@ -60,6 +60,19 @@
 | Garbage lines | 3 among 30 valid → **30 rows**, `rejected_lines=3` |
 | Mixed numeric `0` / `0.5` | `ttft_ms` → **DOUBLE**, values `[0.0, 0.5]` |
 | Import with `pyarrow` blocked | `duckdb_pipeline imported without pyarrow; columns: 29` |
+| `ruff check` / `ruff format --check` touched files | clean |
+
+## P1 Wave 3 evidence (R-06)
+
+| Check | Result |
+|---|---|
+| Targeted workflow + client tests | **183 passed** in 13.11 s |
+| Full suite (clean `runs/`) | **518 passed** in 24.38 s (was 510; +8 tests) |
+| R-06 reproduction | 2 independent joins: `['A:topic-a','A:topic-b']` and `['B:topic-a','B:topic-b']`; **0 pending** |
+| Concurrent vs sequential | 4 tickets / 4 reports / 4 tasks identical `final_result` + `matches_ground_truth` |
+| 20-run stress | 20 concurrent runs match sequential baseline (bounded 30 s) |
+| Dropped branch | only the affected run times out; the other completes |
+| Shared-client attribution | distinct `workflow_id` + `agent_name` per run; per-call override honoured |
 | `ruff check` / `ruff format --check` touched files | clean |
 
 ## Limitations / caveats
