@@ -1,80 +1,59 @@
 # Audit Remediation Progress
 
-**Branch:** `remediation/audit-backlog` (base `main` @ `3a651f8`)
-**Scope this pass:** P0 only — R-01, R-03, R-05. Everything else deferred by user decision.
-**Status:** P0 fixes implemented and tested. Branch `remediation/audit-backlog` pushed; PR [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) opened (OPEN, not merged at the time of this commit). R-05 follow-up fix: `d5ce145`. No issues closed; no P1 work started.
+**Base:** `main` @ `6bd9bd6` (P0 merged via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 merged via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`).
+**Scope:** P0 complete. P1 in progress. R-10 and R-23 remain paused pending real engines / Docker / GPU / image tags.
 
-## Progress
+## Progress (P1)
 
-| Issue | Priority | Status | Tests | Notes |
-|---|---|---|---|---|
-| R-01 | P0 | **Done** | `tests/test_import_smoke.py` — 36 passed | `pyarrow` runtime, `hypothesis` dev, `pynvml` optional `gpu` extra; `pytest`/`pytest-asyncio` moved to dev; `uv.lock` regenerated. Commit `43f1ac6`. |
-| R-03 | P0 | **Done** | `tests/test_telemetry_sink.py` — 16 passed, 20/20 repeat runs | Writer failure no longer waits for a consumed `_STOP`; queue drained on failure; `aclose()`/`flush()`/`emit()` deterministic. Commits `44cf86b`, `0be2a06`. |
-| R-05 | P0 | **Done** | `tests/test_llm_client.py` — 29 passed | `CancelledError` recorded as `success=False` and re-raised; timeout, task-cancel, mid-stream error, telemetry-failure, and cancellation-during-successful-emit paths covered. Commits `3b45acf`, `d5ce145`. |
-| R-02 | P2 | Deferred | — | `mypy` selected as the type checker; lint/format/CI work not started (out of P0 scope). |
-| R-04 | P1 | Deferred (effectively covered) | `tests/test_telemetry_sink.py` | The placeholder test was implemented in `3a651f8` and rewritten deterministically under R-03; R-04 not separately closed. |
-| R-06, R-07, R-08, R-09, R-11–R-22, R-24–R-27 | P1/P2/P3 | Deferred | — | Outside the agreed P0 scope. |
-| R-10 | P2 | **Paused (unverified)** | — | Requires real engines/Docker/GPU. Must not be closed by assumption; document verified-vs-unverified if resumed. |
-| R-23 | P2 | **Paused (unverified)** | — | Requires Docker/Grafana. Same rule as R-10. |
+| Issue | Priority | Status | Branch | PR | Tests | Merge commit |
+|---|---|---|---|---|---|---|
+| R-15 | P1 | **Done (closed)** | `p1/wave-1-bench-driver` | [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) | `tests/test_workload_driver.py` — 19 passed; stats/rate 20/20 | `6bd9bd6` |
+| R-16 | P1 | **Done (closed)** | `p1/wave-1-bench-driver` | [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) | `tests/test_workload_driver.py` — max_tasks/max_time tests | `6bd9bd6` |
+| R-04 | P1 | **Done (closed #29)** | — | — | `tests/test_telemetry_sink.py` | pre-existing (`3a651f8`) |
+| R-12 | P1 | Next | — | — | — | — |
+| R-06 | P1 | Planned (Wave 3) | — | — | — | — |
+| R-08 | P1 | Blocked on R-07 (P2) | — | — | — | — |
+| R-09 | P1 | Blocked on R-07, R-08 | — | — | — | — |
+| R-11 | P1 | Blocked on R-07, R-08 | — | — | — | — |
+| R-13 | P1 | Blocked on R-08, R-12 | — | — | — | — |
+| R-14 | P1 | Blocked on R-08 | — | — | — | — |
+| R-19 | P1 | Blocked on R-02, R-17 (P2) | — | — | — | — |
+| R-20 | P1 | Blocked on R-02 (P2), R-06 | — | — | — | — |
+| R-21 | P1 | Blocked on R-08…R-17 | — | — | — | — |
+| R-22 | P1 | Blocked on R-06, R-08, R-14 | — | — | — | — |
+| R-24 | P1 | Blocked on R-06…R-22 | — | — | — | — |
+| R-10 | P2 | **Paused (unverified)** | — | — | — | — |
+| R-23 | P2 | **Paused (unverified)** | — | — | — | — |
 
-## Commits
+**P2 prerequisites that gate P1 work:** R-07 (#39, telemetry failure policy → R-08/R-09/R-11), R-17 (#44, closed-loop hardening → R-19/R-21), R-02 (#32, mypy + CI → R-19/R-20). Any inclusion of these will be labelled explicitly, not folded silently into a P1 PR.
 
-| Commit | Issue | Summary |
-|---|---|---|
-| `43f1ac6` | R-01 | `fix(deps): declare runtime/dev deps and add clean-install smoke test (R-01)` |
-| `44cf86b` | R-03 | `fix(telemetry): prevent sink deadlock when the writer fails during close (R-03)` |
-| `3b45acf` | R-05 | `fix(engine): record cancelled and timed-out LLM calls as failures (R-05)` |
-| `0be2a06` | R-03 | `test(telemetry): cover R-03 close, async-with, serialization and drain scenarios (R-03)` |
-| `d5ce145` | R-05 | `fix(engine): propagate cancellation during telemetry emit of successful calls (R-05)` |
+## Completed P0
 
-## Verification evidence (actual output)
+| Issue | Priority | Status | PR | Tests | Merge commit |
+|---|---|---|---|---|---|
+| R-01 | P0 | Done | [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) | `tests/test_import_smoke.py` — 36 passed | `d8ba852` |
+| R-03 | P0 | Done | [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) | `tests/test_telemetry_sink.py` — 16 passed, 20/20 runs | `d8ba852` |
+| R-05 | P0 | Done | [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) | `tests/test_llm_client.py` — 29 passed | `d8ba852` |
+
+> P0 issues #31 (R-01), #33 (R-03) and #34 (R-05) were merged via #57 but remain **OPEN** on GitHub (they were not closed during the P0 pass). R-04 (#29) is closed.
+
+## P1 Wave 1 evidence (R-15, R-16)
 
 | Check | Result |
 |---|---|
-| `uv lock --check` | `uv` not installed in this environment; lock verified structurally — 47 packages, only `pyarrow`, `hypothesis`, `pynvml`, `nvidia-ml-py`, `sortedcontainers` added, no version changes or removals |
-| R-01 acceptance: `uv run --frozen python -c "import telemetry.duckdb_pipeline, telemetry.gpu_sampler, telemetry.engine_scraper, bench.scorer, bench.workload_driver"` | `ok` |
-| R-01 regression: hide `pyarrow` via a `sys.meta_path` blocker, run smoke test | `FAILED tests/test_import_smoke.py::test_every_module_imports[telemetry.duckdb_pipeline]` (module named in the failure ID) |
-| `pytest -q` after cleaning `runs/` | **488 passed in 36.19s** (0 skipped) |
-| `pytest tests/test_llm_client.py -q` | **29 passed** |
-| R-05 regression: new cancellation-during-emit test | Fails on the pre-fix code (`DID NOT RAISE CancelledError`); passes after the fix |
-| `pytest tests/test_telemetry_sink.py -q` × 20 | 20/20 runs passed, 0 failures |
-| Sink throughput, 20,000 events (baseline `43f1ac6` vs fixed) | baseline 328,988–338,034 events/s; fixed 322,704–338,910 events/s — no meaningful regression (audit reference ≈122k/s) |
-| `ruff check` on every touched `.py` file | All checks passed |
-| `ruff format --check` on every touched `.py` file | 6 files already formatted |
-| Repo-wide `ruff check .` | 28 errors at PR head (main baseline 30; 21 locally with the two excluded cleanups) |
-| Repo-wide `ruff format --check .` | 8 files at PR head (main baseline 9) |
-
-## Acceptance criteria
-
-### R-01
-- [x] Clean locked install imports `telemetry.duckdb_pipeline`, `telemetry.gpu_sampler`, `telemetry.engine_scraper`, `bench.scorer`, `bench.workload_driver`.
-- [x] `pyarrow` (runtime), `hypothesis` (dev), `pynvml` (optional `gpu` extra) in `pyproject.toml` and `uv.lock`.
-- [x] `pytest`/`pytest-asyncio` are not runtime dependencies.
-- [x] `tests/test_import_smoke.py` parametrizes every discovered shipped module, so an `ImportError` names the module.
-- [x] `uv lock --check` passes (verified during implementation; `uv` was unavailable in the later review environment, where the lock was re-verified structurally).
-
-### R-03
-- [x] Scenarios A (emit then close), B (failure before close) and C (`async with`) complete within 1 s with `sink.error` set.
-- [x] `flush()` after failure raises `RuntimeError("telemetry writer failed")` with the original exception as `__cause__`.
-- [x] `emit()` after failure raises `RuntimeError`.
-- [x] `queue.join()` never hangs after failure (all tests use `asyncio.wait_for(..., 2.0)` guards).
-- [x] File handle is closed after `aclose()` in all scenarios (`sink._handle is None`).
-- [x] Success-path behavior and pre-existing sink tests unchanged.
-- [x] 20 repeat runs without flakiness.
-
-### R-05
-- [x] The issue's reproduction prints `1 False CancelledError` (one event, failure, descriptive error).
-- [x] `task.cancel()` of a pending `chat()` emits one failure event and propagates `CancelledError`.
-- [x] A mid-stream error records `success=False` with the exception text.
-- [x] A successful call records `success=True`, `error=None`.
-- [x] A sink failure during `finally` does not mask the original exception or cancellation.
-- [x] A cancellation delivered while emitting telemetry for an already-successful call propagates as `CancelledError` (regression test `test_cancellation_during_successful_emit_propagates`).
+| `pytest tests/test_workload_driver.py -q` | **19 passed** (~3.6 s) |
+| Full suite (clean `runs/`) | **501 passed** (was 488; +13 tests) |
+| Statistical + rate tests × 20 | **20/20 runs clean**, 0 flakes |
+| R-15 reproduction (λ=20, n=200, seed=1) | last arrival **9.312 s** (exp. 10, −6.9%); arrivals <0.1 s = **1** (was 172); mean gap **0.0467 s** (exp. 0.05, −6.6%) |
+| R-16 reproduction | `max_tasks=5` ran **5** (was 4); `max_time_s=0.5` returned partial list (no `TimeoutError`) |
+| `ruff check` / `ruff format --check` touched files | clean |
+| GitHub Actions | 0 workflows / 0 runs — no CI configured; local verification is the evidence |
 
 ## Limitations / caveats
 
-1. **Suite is not idempotent.** `tests/test_run_context.py` uses fixed `runs/` names (`sink-test`, `load-events-test`, `aclose-test`); a second `pytest -q` without deleting `runs/` fails those 3 tests with `FileExistsError`. This is the R-19 test-isolation defect and was left untouched (outside P0). Verified: first run 488 passed, immediate second run 3 failed / 485 passed.
-2. **Repo-wide lint baseline deferred.** At `main`, `ruff check .` reports 30 errors and `ruff format --check .` 9 unformatted files; this PR reduces that to 28 errors / 8 files at PR head because the touched files are clean (R-02 owns the rest). With the two excluded working-tree cleanups applied locally the counts are 21 / 8. Only files touched by R-01/R-03/R-05 are guaranteed clean.
-3. **Optional GPU extra.** A plain `uv sync` installs no `pynvml`; `uv sync --extra gpu` installs `pynvml 13.0.1` + `nvidia-ml-py`. `telemetry/gpu_sampler.py` already degrades gracefully when it is absent.
-4. **Unverified environment items.** R-10 (metric names, endpoint paths/ports, pinned image tags) and R-23 (Grafana/Prometheus assets) were not started and are not claimed as verified.
-5. **Unrelated working-tree edits.** `tests/test_run_context.py` and `tests/test_telemetry_models.py` carry pre-existing import-ordering/unused-import cleanups. They were not authored for this pass, were not committed, and were left untouched.
-6. **GitHub status.** Branch `remediation/audit-backlog` is pushed and PR [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) is open (not merged at the time of this commit). No issues were closed; no P1 work was started. The two excluded working-tree cleanups remain uncommitted.
+1. **Suite is not idempotent (R-19).** `tests/test_run_context.py` uses fixed `runs/` names; a second `pytest -q` without deleting them fails 3 tests with `FileExistsError`. Still out of scope for Wave 1; evidence preserved.
+2. **Repo-wide lint baseline deferred (R-02).** Only touched files are guaranteed Ruff-clean; repo-wide `ruff check .` still reports the pre-existing backlog that R-02 owns.
+3. **Closed-loop hardening deferred (R-17).** Result indexing / concurrency control / configurable timeout in `run_closed_loop` are intentionally unchanged in this wave.
+4. **Optional GPU extra.** Plain `uv sync` installs no `pynvml`; use `uv sync --extra gpu`.
+5. **Unverified environment items.** R-10 and R-23 remain paused and are not claimed verified.
+6. **Unrelated working-tree edits.** `tests/test_run_context.py` and `tests/test_telemetry_models.py` carry pre-existing cleanups and are not committed or included in any remediation PR.
