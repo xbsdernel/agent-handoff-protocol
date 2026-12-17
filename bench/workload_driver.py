@@ -16,7 +16,7 @@ import asyncio
 import logging
 import math
 import random
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 async def run_closed_loop(
-    workflow_fn: Callable[[int], asyncio.Future],
+    workflow_fn: Callable[[int], Awaitable[Any]],
     tasks: list[int],
     concurrency: int,
     max_tasks: int | None = None,
@@ -161,7 +161,7 @@ def poisson_arrival_offsets(
 
 
 async def run_open_loop(
-    workflow_fn: Callable[[int], asyncio.Future],
+    workflow_fn: Callable[[int], Awaitable[Any]],
     tasks: list[int],
     arrival_rate_lambda: float,
     seed: int | None = None,

@@ -185,11 +185,10 @@ def run_pipeline(
                     f"COPY (SELECT * FROM {source} WHERE event_type IS NOT NULL) "
                     f"TO {_quote(parquet_path)} (FORMAT PARQUET, COMPRESSION ZSTD)"
                 )
-            rows = int(
-                con.execute(
-                    f"SELECT count(*) FROM read_parquet({_quote(parquet_path)})"
-                ).fetchone()[0]
-            )
+            row = con.execute(
+                f"SELECT count(*) FROM read_parquet({_quote(parquet_path)})"
+            ).fetchone()
+            rows = int(row[0]) if row is not None else 0
         finally:
             con.close()
 
