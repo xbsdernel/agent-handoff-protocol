@@ -133,6 +133,18 @@ class EngineMetricsEvent(Event):
     values: dict[str, float] = Field(default_factory=dict)
 
 
+class ScoreSummaryEvent(Event):
+    """Aggregate outcome of scoring one run (R-14).
+
+    Appended to the run's ``events.jsonl`` by ``bench.scorer.score_run``.
+    """
+
+    event_type: Literal["score.summary"] = "score.summary"
+    n_scored: int = Field(default=0, ge=0)
+    success_rate: float = Field(default=0.0, ge=0, le=1)
+    counts: dict[str, int] = Field(default_factory=dict)
+
+
 class GPUMetricsEvent(Event):
     """One NVML sample for one device (R-11).
 
@@ -186,6 +198,8 @@ def parse_event(data: Event | str | bytes | Mapping[str, Any]) -> Event:
         model = EngineMetricsEvent
     elif event_type == "gpu.metrics":
         model = GPUMetricsEvent
+    elif event_type.startswith("score."):
+        model = ScoreSummaryEvent
     else:
         model = ProtocolEvent
     return model.model_validate(payload)
@@ -216,6 +230,7 @@ __all__ = [
     "LLMCallEvent",
     "ProtocolEvent",
     "Severity",
+    "ScoreSummaryEvent",
     "SystemEvent",
     "WorkflowEvent",
     "load_events",
