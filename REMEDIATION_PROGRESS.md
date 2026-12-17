@@ -1,6 +1,6 @@
 # Audit Remediation Progress
 
-**Base:** `main` @ `5232b86` (P0 via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`; P1 Wave 2 via [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) @ `69ab771`; P1 Wave 3 via [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) @ `b0d5eee`; P2 prerequisite R-07 via [#64](https://github.com/xbsdernel/agent-handoff-protocol/pull/64) @ `eac4726` and closeout [#65](https://github.com/xbsdernel/agent-handoff-protocol/pull/65) @ `5232b86`).
+**Base:** `main` @ `67d4c7f` (P0 via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`; P1 Wave 2 via [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) @ `69ab771`; P1 Wave 3 via [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) @ `b0d5eee`; P2 prerequisite R-07 via [#64](https://github.com/xbsdernel/agent-handoff-protocol/pull/64) @ `eac4726` and closeout [#65](https://github.com/xbsdernel/agent-handoff-protocol/pull/65) @ `5232b86`; P1 Wave 5 (R-08) via [#67](https://github.com/xbsdernel/agent-handoff-protocol/pull/67) @ `67d4c7f`).
 **Scope:** P0 complete. P1 in progress. R-10 and R-23 remain paused pending real engines / Docker / GPU / image tags.
 
 ## Progress (P1)
@@ -13,15 +13,15 @@
 | R-12 | P1 | **Done (closed)** | `p1/wave-2-duckdb-pipeline` | [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) | `tests/test_duckdb_pipeline.py` — 9 passed; 100k in 0.509 s | `69ab771` |
 | R-06 | P1 | **Done (closed)** | `p1/wave-3-workflow-isolation` | [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) | targeted 183 passed; full suite 518 | `b0d5eee` |
 | R-07 | P2 | **Done (closed #39)** | `p1/wave-4-telemetry-failure-policy` (+ closeout `p1/wave-4b-gpu-stop-logging`) | [#64](https://github.com/xbsdernel/agent-handoff-protocol/pull/64), [#65](https://github.com/xbsdernel/agent-handoff-protocol/pull/65) | targeted 66 passed; full suite 528 | `eac4726`, `5232b86` |
-| R-08 | P1 | **Ready** (deps done; see decision note) | — | — | — | — |
-| R-09 | P1 | Blocked on R-08 | — | — | — | — |
-| R-11 | P1 | Blocked on R-08 | — | — | — | — |
-| R-13 | P1 | Blocked on R-08 (R-12 done) | — | — | — | — |
-| R-14 | P1 | Blocked on R-08 | — | — | — | — |
+| R-08 | P1 | **Done (closed)** | `p1/wave-5-composition-layer` | [#67](https://github.com/xbsdernel/agent-handoff-protocol/pull/67) | targeted 56 passed; full suite 546 | `67d4c7f` |
+| R-09 | P1 | **Ready** (R-01, R-07, R-08 done) | — | — | — | — |
+| R-11 | P1 | **Ready** (R-01, R-07, R-08 done) | — | — | — | — |
+| R-13 | P1 | **Ready** (R-05, R-08, R-12 done) | — | — | — | — |
+| R-14 | P1 | **Ready** (R-08 done) | — | — | — | — |
 | R-19 | P1 | Blocked on R-02, R-17 (P2) | — | — | — | — |
 | R-20 | P1 | Blocked on R-02 (P2) | — | — | — | — |
-| R-21 | P1 | Blocked on R-08…R-17 | — | — | — | — |
-| R-22 | P1 | Blocked on R-08, R-14 | — | — | — | — |
+| R-21 | P1 | Blocked on R-09, R-11, R-14, R-17 | — | — | — | — |
+| R-22 | P1 | Blocked on R-14 | — | — | — | — |
 | R-24 | P1 | Blocked on R-13, R-14, R-21, R-22 | — | — | — | — |
 | R-10 | P2 | **Paused (unverified)** | — | — | — | — |
 | R-23 | P2 | **Paused (unverified)** | — | — | — | — |
@@ -88,6 +88,19 @@
 | Hot-path survival | client and router complete normally with a failed sink (`safe_emit`) |
 | Programming errors | logged at ERROR, counted `invalid_events`, re-raised by helper; collectors count and continue |
 | Closeout | last bare `except Exception: pass` (`GPUSampler.stop()` shutdown) now logs WARNING — `test_sampler_stop_logs_shutdown_failure` |
+| `ruff check` / `ruff format --check` touched files | clean |
+
+## Wave 5 evidence (R-08)
+
+| Check | Result |
+|---|---|
+| Targeted run-experiment/CLI/sink/model/policy tests | **56 passed** in 14.24 s |
+| Full suite (clean `runs/`) | **546 passed** in 38.21 s on merged `main` (was 528; +18 tests) |
+| End to end | all 3 workflows at concurrency 3 + open-loop smoke complete with started/completed `WorkflowEvent`s, `results.jsonl`, `summary.json`, `telemetry_health.json` |
+| Timeout/failure isolation | hung task recorded `timeout` at 0.2 s; single failing task does not affect others |
+| Teardown | no leaked tasks after completion, factory exception, and external cancellation |
+| Sink race found & fixed | concurrent first emits spawned orphan writers (`aclose` hang) — lock-guarded `start()`, regression test added |
+| CLI | loopback mock-server subprocess tests: flag overrides, exit 0 despite failures, non-zero on invalid config/unreachable engine |
 | `ruff check` / `ruff format --check` touched files | clean |
 
 ## Limitations / caveats
