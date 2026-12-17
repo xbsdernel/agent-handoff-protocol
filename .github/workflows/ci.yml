@@ -42,6 +42,8 @@ jobs:
         run: uv run --frozen --with mypy mypy
 
       - name: Tests with coverage
+        env:
+          HYPOTHESIS_PROFILE: ci
         run: >
           uv run --frozen --with pytest-cov pytest -q
           --cov=ahp --cov=bench --cov=engine --cov=harness --cov=telemetry

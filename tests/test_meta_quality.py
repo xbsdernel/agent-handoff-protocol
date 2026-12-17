@@ -77,7 +77,15 @@ def find_tests_without_assertions(source: str) -> list[str]:
     for node in _functions(tree):
         if not node.name.startswith("test_"):
             continue
-        has_assert = any(isinstance(n, ast.Assert) for n in ast.walk(node))
+        has_assert = any(
+            isinstance(n, ast.Assert)
+            or (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id.lstrip("_").startswith("assert_")
+            )
+            for n in ast.walk(node)
+        )
         has_raises = any(
             isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
@@ -273,6 +281,7 @@ def test_vacuous_checker_fires() -> None:
 def test_no_assertion_checker_fires() -> None:
     assert find_tests_without_assertions("def test_x():\n    compute()\n") == ["test_x"]
     assert find_tests_without_assertions("def test_ok():\n    assert compute()\n") == []
+    assert find_tests_without_assertions("def test_ok():\n    assert_helper(compute())\n") == []
     assert (
         find_tests_without_assertions(
             "import pytest\ndef test_ok():\n    with pytest.raises(ValueError):\n        boom()\n"
