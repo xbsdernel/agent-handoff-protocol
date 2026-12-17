@@ -19,6 +19,7 @@ Failures raise :class:`PipelineError` instead of degrading to a warning string.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +50,7 @@ EVENT_COLUMNS: Final[dict[str, str]] = {
     "state": "VARCHAR",
     "detail": "VARCHAR",
     "valid_schema": "BOOLEAN",
+    "warmup": "BOOLEAN",
     "severity": "VARCHAR",
     # LLM call metrics (LLMCallEvent).
     "agent_name": "VARCHAR",
@@ -221,64 +223,249 @@ def run_pipeline(
 
 
 # ---------------------------------------------------------------------------
-# Pre-built DuckDB SQL views (R-13 owns the view SQL)
+# Pre-built DuckDB SQL views (R-13)
 # ---------------------------------------------------------------------------
+#
+# View semantics (units, filters, exclusions):
+# - vw_workflow_summary: one row per (run_id, workflow_id) over workflow
+#   lifecycle + llm_call + protocol events sharing that workflow_id.
+#   Warm-up workflows excluded (COALESCE(warmup, false) = false). Status is
+#   'completed' when a 'completed' (R-08 WorkflowEvent) or
+#   'workflow.completed' (router) event exists, else 'failed' when a
+#   'failed'/'workflow.failed' exists, else 'unfinished'. duration_ms is
+#   (max-min timestamp_ns)/1e6. LEFT JOINs `scores` (ingest_scores) for the
+#   R-14 outcome when present.
+# - vw_llm_metrics: per (engine_name, workflow_id, agent_name) plus run
+#   concurrency from the `runs` metadata table. Percentiles use
+#   quantile_cont over SUCCESSFUL calls only; failed calls are counted in
+#   num_failed and never enter percentiles.
+# - vw_protocol_health: per run_id counts (not flags) of handoffs, retries,
+#   ack timeouts, duplicates, escalations, agent errors and system events,
+#   with valid_handoff_ratio and escalation_rate.
+# - runs: run parameters ingested from config.yaml/environment.json
+#   (ingest_run_metadata); concurrency lives here, never on events.
+#
+# register_views first adds any missing optional columns to events_table so
+# views also succeed on tables built by read_json_auto from older runs.
+
+#: Columns views rely on; added with ALTER ... IF NOT EXISTS when absent.
+_OPTIONAL_VIEW_COLUMNS: Final[tuple[str, ...]] = (
+    "workflow_id",
+    "hop_count",
+    "valid_schema",
+    "warmup",
+    "agent_name",
+    "engine_name",
+    "ttft_ms",
+    "latency_ms",
+    "tokens_per_second",
+    "total_tokens",
+    "success",
+)
+
+_RUNS_DDL = """CREATE TABLE IF NOT EXISTS runs (
+    run_id VARCHAR,
+    engine VARCHAR,
+    workflow VARCHAR,
+    concurrency INTEGER,
+    seed INTEGER,
+    mode VARCHAR,
+    warmup_count INTEGER,
+    git_sha VARCHAR,
+    model VARCHAR
+)"""
+
+_SCORES_DDL = """CREATE TABLE IF NOT EXISTS scores (
+    run_id VARCHAR,
+    task_id VARCHAR,
+    outcome VARCHAR
+)"""
+
+
+def _pct(column: str, q: float, alias: str) -> str:
+    """Successful-only percentile fragment for ``vw_llm_metrics``."""
+
+    return f"quantile_cont(e.{column}, {q}) FILTER (WHERE COALESCE(e.success, true)) AS {alias}, "
+
+
+def _llm_metrics_sql() -> str:
+    parts = [
+        "CREATE OR REPLACE VIEW vw_llm_metrics AS ",
+        "SELECT ",
+        "e.run_id AS run_id, ",
+        "e.engine_name AS engine, ",
+        "e.workflow_id AS workflow_id, ",
+        "e.agent_name AS agent_name, ",
+        "r.concurrency AS concurrency, ",
+        "COUNT(*) AS num_calls, ",
+        "COUNT(*) FILTER (WHERE NOT COALESCE(e.success, true)) AS num_failed, ",
+    ]
+    for label, column in (
+        ("ttft_ms", "ttft_ms"),
+        ("latency_ms", "latency_ms"),
+        ("tokens_per_second", "tokens_per_second"),
+    ):
+        for q, tag in ((0.5, "p50"), (0.9, "p90"), (0.95, "p95")):
+            parts.append(_pct(column, q, f"{tag}_{label}"))
+    parts.extend(
+        [
+            "SUM(e.total_tokens) AS total_tokens ",
+            "FROM events_table e ",
+            "LEFT JOIN runs r ON r.run_id = e.run_id ",
+            "WHERE e.event_type = 'llm_call' ",
+            "GROUP BY e.run_id, e.engine_name, e.workflow_id, e.agent_name, r.concurrency",
+        ]
+    )
+    return "".join(parts)
+
 
 VIEW_DEFINITIONS: dict[str, str] = {
     "vw_workflow_summary": (
+        "CREATE OR REPLACE VIEW vw_workflow_summary AS "
+        "SELECT "
+        "e.run_id AS run_id, "
+        "e.workflow_id AS workflow_id, "
+        "MIN(e.timestamp_ns) AS start_ns, "
+        "MAX(e.timestamp_ns) AS end_ns, "
+        "(MAX(e.timestamp_ns) - MIN(e.timestamp_ns)) / 1000000.0 AS duration_ms, "
+        "CASE "
+        "WHEN bool_or(e.event_type IN ('completed', 'workflow.completed')) THEN 'completed' "
+        "WHEN bool_or(e.event_type IN ('failed', 'workflow.failed')) THEN 'failed' "
+        "ELSE 'unfinished' END AS status, "
+        "COUNT(*) AS event_count, "
+        "MAX(e.hop_count) AS max_hop_count, "
+        "COUNT(*) FILTER (WHERE e.event_type = 'llm_call') AS llm_call_count, "
+        "s.outcome AS score_outcome "
+        "FROM events_table e "
+        "LEFT JOIN scores s ON s.run_id = e.run_id AND s.task_id = e.workflow_id "
+        "WHERE e.workflow_id IS NOT NULL AND NOT COALESCE(e.warmup, false) "
+        "GROUP BY e.run_id, e.workflow_id, s.outcome"
+    ),
+    "vw_llm_metrics": _llm_metrics_sql(),
+    "vw_protocol_health": (
+        "CREATE OR REPLACE VIEW vw_protocol_health AS "
         "SELECT "
         "run_id, "
-        "MIN(timestamp_ns) AS start_time, "
-        "MAX(timestamp_ns) AS end_time, "
-        "COUNT(*) AS event_count, "
-        "MAX(CASE WHEN event_type = 'workflow.completed' THEN 1 ELSE 0 END) AS success, "
-        "MAX(gpu_utilization_percent) AS max_gpu_util_pct "
+        "COUNT(*) AS total_events, "
+        "COUNT(*) FILTER (WHERE event_type LIKE 'handoff.%') AS handoff_count, "
+        "COUNT(*) FILTER (WHERE event_type LIKE 'handoff.%' "
+        "AND COALESCE(valid_schema, true)) AS valid_handoffs, "
+        "COUNT(*) FILTER (WHERE event_type LIKE 'handoff.%' "
+        "AND valid_schema = false) AS malformed_handoffs, "
+        "COUNT(*) FILTER (WHERE event_type = 'handoff.retry') AS retries, "
+        "COUNT(*) FILTER (WHERE event_type = 'handoff.ack_timeout') AS ack_timeouts, "
+        "COUNT(*) FILTER (WHERE event_type = 'handoff.duplicate') AS duplicates, "
+        "COUNT(*) FILTER (WHERE event_type IN ('workflow.escalated', 'system.escalation')) "
+        "AS escalations, "
+        "COUNT(*) FILTER (WHERE event_type = 'agent.error') AS agent_errors, "
+        "COUNT(*) FILTER (WHERE event_type LIKE 'system.%') AS system_events, "
+        "COUNT(*) FILTER (WHERE event_type LIKE 'handoff.%' AND COALESCE(valid_schema, true)) "
+        "  * 1.0 / NULLIF(COUNT(*) FILTER (WHERE event_type LIKE 'handoff.%'), 0) "
+        "AS valid_handoff_ratio, "
+        "COUNT(*) FILTER (WHERE event_type IN ('workflow.escalated', 'system.escalation')) "
+        "  * 1.0 / NULLIF(COUNT(*) FILTER (WHERE event_type LIKE 'handoff.%'), 0) "
+        "AS escalation_rate "
         "FROM events_table "
         "GROUP BY run_id"
-    ),
-    "vw_llm_metrics": (
-        "SELECT "
-        "engine_name AS engine, "
-        "concurrency, "
-        "PERCENTILE_CONT_TD(ttft_ms, 0.5) AS p50_ttft_ms, "
-        "PERCENTILE_CONT_TD(ttft_ms, 0.9) AS p90_ttft_ms, "
-        "PERCENTILE_CONT_TD(ttft_ms, 0.95) AS p95_ttft_ms, "
-        "AVG(latency_ms) AS avg_latency_ms, "
-        "SUM(total_tokens) AS total_tokens, "
-        "COUNT(*) AS num_calls "
-        "FROM events_table "
-        "WHERE event_type = 'llm_call' "
-        "GROUP BY engine_name, concurrency"
-    ),
-    "vw_protocol_health": (
-        "SELECT "
-        "COUNT(*) AS total_events, "
-        "MAX(CASE WHEN valid_schema THEN 1 ELSE 0 END) AS valid_count, "
-        "MAX(CASE WHEN NOT valid_schema THEN 1 ELSE 0 END) AS malformed_count, "
-        "MAX(CASE WHEN event_type LIKE 'handoff.%' THEN 1 ELSE 0 END) AS handoff_count, "
-        "MAX(CASE WHEN event_type LIKE 'system.%' THEN 1 ELSE 0 END) AS system_count "
-        "FROM events_table"
     ),
 }
 
 
-def register_views(
-    con: Any,  # duckdb.DuckDBPyConnection
-    parquet_path: str,
-) -> dict[str, Any]:
-    """Register the three pre-built DuckDB views over the given Parquet file.
+def _ensure_metadata_tables(con: Any) -> None:
+    con.execute(_RUNS_DDL)
+    con.execute(_SCORES_DDL)
 
-    Returns a dict mapping view name → query result (as list of dicts).
+
+def _ensure_optional_columns(con: Any) -> None:
+    for column in _OPTIONAL_VIEW_COLUMNS:
+        con.execute(
+            f"ALTER TABLE events_table ADD COLUMN IF NOT EXISTS {column} {EVENT_COLUMNS[column]}"
+        )
+
+
+def register_views(con: Any) -> list[str]:
+    """Create the analytical views (and metadata tables) on ``con``.
+
+    The connection must already hold ``events_table`` (see
+    :func:`run_pipeline`). Views are created with ``CREATE OR REPLACE VIEW``
+    so they persist in file-backed databases. Returns the created view
+    names (plus ``runs``/``scores`` tables). Raises :class:`PipelineError`
+    on any SQL failure.
     """
 
-    results: dict[str, Any] = {}
-    for view_name, sql in VIEW_DEFINITIONS.items():
-        try:
+    try:
+        _ensure_metadata_tables(con)
+        _ensure_optional_columns(con)
+        created: list[str] = []
+        for view_name, sql in VIEW_DEFINITIONS.items():
             con.execute(sql)
-            # Fetch result set
-            rows = con.execute(f"SELECT * FROM {view_name}").fetchall()
-            cols = [desc[0] for desc in con.execute(f"SELECT * FROM {view_name}").description]
-            results[view_name] = [dict(zip(cols, row, strict=False)) for row in rows]
-        except Exception as exc:  # noqa: BLE001 - view creation should not crash
-            results[view_name] = {"error": str(exc)}
-    return results
+            created.append(view_name)
+        created.extend(["runs", "scores"])
+        return created
+    except PipelineError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as a typed pipeline error
+        raise PipelineError(f"failed to register DuckDB views: {exc}") from exc
+
+
+def ingest_run_metadata(con: Any, run_dir: str | Path) -> str:
+    """Load one run's parameters into the ``runs`` table; return its run_id."""
+
+    import yaml
+
+    run_path = Path(run_dir)
+    config: dict[str, Any] = {}
+    config_path = run_path / "config.yaml"
+    if config_path.is_file():
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            config = loaded
+    environment: dict[str, Any] = {}
+    env_path = run_path / "environment.json"
+    if env_path.is_file():
+        loaded_env = json.loads(env_path.read_text(encoding="utf-8"))
+        if isinstance(loaded_env, dict):
+            environment = loaded_env
+
+    run_id = run_path.name
+    _ensure_metadata_tables(con)
+    con.execute("DELETE FROM runs WHERE run_id = ?", [run_id])
+    con.execute(
+        "INSERT INTO runs (run_id, engine, workflow, concurrency, seed, mode,"
+        " warmup_count, git_sha, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            run_id,
+            config.get("engine"),
+            config.get("workflow"),
+            config.get("concurrency"),
+            config.get("seed"),
+            config.get("mode"),
+            config.get("warmup_tasks", 0),
+            environment.get("git_commit") or environment.get("git_sha"),
+            config.get("model"),
+        ],
+    )
+    return run_id
+
+
+def ingest_scores(con: Any, run_dir: str | Path) -> int:
+    """Load a run's ``scores.json`` (R-14) into the ``scores`` table."""
+
+    run_path = Path(run_dir)
+    scores_path = run_path / "scores.json"
+    if not scores_path.is_file():
+        return 0
+    payload = json.loads(scores_path.read_text(encoding="utf-8"))
+    per_task = payload.get("per_task", {}) if isinstance(payload, dict) else {}
+    _ensure_metadata_tables(con)
+    con.execute("DELETE FROM scores WHERE run_id = ?", [run_path.name])
+    loaded = 0
+    for task_id, entry in per_task.items():
+        if not isinstance(entry, dict):
+            continue
+        con.execute(
+            "INSERT INTO scores (run_id, task_id, outcome) VALUES (?, ?, ?)",
+            [run_path.name, str(task_id), str(entry.get("outcome", ""))],
+        )
+        loaded += 1
+    return loaded
