@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import statistics
+from typing import Any
 
 import pytest
 from scipy import stats
@@ -34,37 +35,142 @@ async def _stub_workflow(task_id: int) -> dict:
 
 @pytest.mark.asyncio
 async def test_closed_loop_basic() -> None:
-    """Closed-loop maintains concurrency limit."""
+    """Closed-loop maintains concurrency limit (peak in-flight asserted)."""
+    state = {"in_flight": 0, "peak": 0}
+
+    async def instrumented(task_id: int) -> dict:
+        state["in_flight"] += 1
+        state["peak"] = max(state["peak"], state["in_flight"])
+        try:
+            await asyncio.sleep(0.01)
+            return {"status": "OK", "task_id": task_id}
+        finally:
+            state["in_flight"] -= 1
+
     tasks = list(range(20))
-    results = await run_closed_loop(_stub_workflow, tasks, concurrency=3)
+    results = await run_closed_loop(instrumented, tasks, concurrency=3)
     assert len(results) == 20
-    # Check that at any point, at most 3 were running (we verify completion count)
     assert all(r["status"] == "OK" for r in results)
+    assert state["peak"] == 3
 
 
 @pytest.mark.asyncio
 async def test_closed_loop_max_tasks() -> None:
-    """Closed-loop stops after max_tasks completions."""
+    """Closed-loop stops after max_tasks completions (R-17 semantics).
+
+    Exactly ``max_tasks`` entries complete; in-flight tasks at that moment
+    are cancelled and marked CANCELLED; the rest remain None.
+    """
     tasks = list(range(50))
     results = await run_closed_loop(_stub_workflow, tasks, concurrency=3, max_tasks=10)
-    completed = sum(1 for r in results if r is not None)
-    assert completed == 10
+    ok = [r for r in results if isinstance(r, dict) and r.get("status") == "OK"]
+    cancelled = [r for r in results if isinstance(r, dict) and r.get("status") == "CANCELLED"]
+    assert len(ok) == 10
+    assert len(cancelled) <= 2  # at most concurrency-1 others were in flight
+    assert all(r is None or isinstance(r, dict) for r in results)
 
 
 @pytest.mark.asyncio
 async def test_closed_loop_timeout_guard() -> None:
-    """Closed-loop timeout guard fires for slow workflows."""
+    """A hung workflow is aborted at per_workflow_timeout_s; batch continues."""
 
-    async def _slow_workflow(task_id: int) -> dict:
-        await asyncio.sleep(10.0)  # exceed the 60s default? no, 10 < 60
+    async def _hung(task_id: int) -> dict:
+        if task_id == 2:
+            await asyncio.sleep(1000)
+        return {"status": "OK", "task_id": task_id}
+
+    results = await run_closed_loop(
+        _hung, list(range(5)), concurrency=2, per_workflow_timeout_s=0.2
+    )
+    assert results[2] == {"status": "TIMEOUT_ABORT", "task_id": 2}
+    assert [r["status"] for r in results if r["task_id"] != 2] == ["OK"] * 4
+
+
+@pytest.mark.asyncio
+async def test_non_contiguous_task_ids() -> None:
+    """Results align by position for arbitrary task ids (R-17 reproduction)."""
+
+    async def wf(i: int) -> int:
+        return i * 10
+
+    assert await run_closed_loop(wf, [100, 101, 102], 2) == [1000, 1010, 1020]
+
+
+@pytest.mark.asyncio
+async def test_on_result_hook() -> None:
+    """on_result receives one call per finished task, right index/payload."""
+
+    seen: list[tuple[int, Any]] = []
+
+    async def hook(idx: int, result: Any) -> None:
+        seen.append((idx, result))
+
+    results = await run_closed_loop(_stub_workflow, [10, 20, 30], concurrency=2, on_result=hook)
+    assert [r["task_id"] for r in results] == [10, 20, 30]
+    assert sorted(seen) == [(i, results[i]) for i in range(3)]
+
+
+@pytest.mark.asyncio
+async def test_max_tasks_cancels_inflight() -> None:
+    """max_tasks cancels in-flight workflows instead of waiting for them."""
+
+    async def slow(task_id: int) -> dict:
+        await asyncio.sleep(5)
+        return {"status": "OK", "task_id": task_id}
+
+    async def fast(task_id: int) -> dict:
+        return {"status": "OK", "task_id": task_id}
+
+    def pick(task_id: int) -> Any:
+        return fast(task_id) if task_id == 0 else slow(task_id)
+
+    results = await run_closed_loop(
+        pick, list(range(10)), concurrency=3, max_tasks=1, per_workflow_timeout_s=30
+    )
+    assert results[0]["status"] == "OK"
+    cancelled = [r for r in results if isinstance(r, dict) and r.get("status") == "CANCELLED"]
+    assert 1 <= len(cancelled) <= 2
+    assert results[9] is None
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_cleans_up() -> None:
+    """External cancellation cancels workers/in-flight and leaks nothing."""
+
+    before = asyncio.all_tasks()
+
+    async def slow(task_id: int) -> dict:
+        await asyncio.sleep(100)
         return {"status": "OK"}
 
-    # Use a short timeout by wrapping: we test that TimeoutError path exists
-    # by directly testing the except clause via a very slow workflow
-    # The 60s default is in the code; we just verify no crash.
-    tasks = list(range(5))
-    results = await run_closed_loop(_stub_workflow, tasks, concurrency=3)
-    assert len(results) == 5
+    task = asyncio.create_task(run_closed_loop(slow, list(range(6)), concurrency=2))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.asyncio
+async def test_no_unretrieved_exceptions(caplog: Any) -> None:
+    """Failing workflows surface as ERROR entries, never as leaked task errors."""
+
+    loop_errors: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+
+        async def boom(task_id: int) -> dict:
+            raise RuntimeError(f"boom {task_id}")
+
+        results = await run_closed_loop(boom, [100, 101], concurrency=2)
+        await asyncio.sleep(0.1)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert [r["status"] for r in results] == ["ERROR", "ERROR"]
+    assert loop_errors == []
 
 
 # ---------------------------------------------------------------------------
