@@ -134,18 +134,23 @@ class EngineMetricsEvent(Event):
 
 
 class GPUMetricsEvent(Event):
-    """One NVML sample (R-08 sink; populated by R-11's sampler).
+    """One NVML sample for one device (R-11).
 
-    Memory is recorded in **bytes** (what NVML reports); consumers convert to
-    MiB explicitly instead of trusting a mislabelled ``*_mb`` field.
+    Memory is carried in both units, correctly labelled: raw NVML **bytes**
+    (``memory_*_bytes``, the R-08 contract) and derived MiB
+    (``memory_*_mib`` = bytes / 1048576, the R-11 AC). There is no
+    ``concurrency`` field (R-11 §6).
     """
 
     event_type: Literal["gpu.metrics"] = "gpu.metrics"
     device_index: int = Field(default=0, ge=0)
-    concurrency: str | None = None
-    gpu_memory_used_bytes: int | None = Field(default=None, ge=0)
-    gpu_memory_total_bytes: int | None = Field(default=None, ge=0)
-    gpu_utilization_percent: float | None = Field(default=None, ge=0, le=100)
+    memory_used_bytes: int | None = Field(default=None, ge=0)
+    memory_total_bytes: int | None = Field(default=None, ge=0)
+    memory_used_mib: float | None = Field(default=None, ge=0)
+    memory_total_mib: float | None = Field(default=None, ge=0)
+    utilization_percent: float | None = Field(default=None, ge=0, le=100)
+    temperature_c: float | None = None
+    power_w: float | None = Field(default=None, ge=0)
 
 
 def parse_event(data: Event | str | bytes | Mapping[str, Any]) -> Event:
