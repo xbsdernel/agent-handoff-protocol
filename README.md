@@ -319,6 +319,36 @@ failures still exit 0. Each run directory contains:
 Warm-up tasks (`warmup_tasks`) run first and are flagged in both
 `results.jsonl` and `WorkflowEvent`s so analysis can exclude them.
 
+### "No-AHP" free-text baseline and comparison (R-22)
+
+`harness/baseline/` implements the control condition: the same support
+triage → billing → reply roles exchange colloquial plain text through a
+minimal string bus (`NaiveRouter`: no schemas, no ACKs, no validation, hop
+safety cap only) instead of structured AHP messages. The agents use the
+same tools, model/client settings and prompts-as-semantic-source as the
+AHP chain — the protocol is the only independent variable. The final
+free-text reply is converted to `{decision, refund_amount}` by the
+documented rule-based extractor in `harness/baseline/extractor.py`
+(strict by default; `--lenient-extractor` runs the lenient variant for
+sensitivity). Unparseable replies are counted, never coerced.
+
+```bash
+python -m bench.run_baseline_comparison --output-dir runs/comparison \
+    --engine-url http://127.0.0.1:8001/v1 --concurrency 5
+```
+
+This runs the same 50 support tickets through both arms, scores both run
+directories with the R-14 scorer, and writes `comparison.json` /
+`comparison.md` with `valid_handoff_rate`, `task_completion_rate`,
+`decision_accuracy`, `unparseable_output_count`, `fact_omission_rate` per
+arm plus AHP-minus-baseline deltas. Fairness constraints: identical
+tickets, seed, concurrency and engine/mock settings for both arms; fact
+omission uses one shared checker (customer id, charged amount and charge
+dates from ground truth must survive into downstream handoffs), while
+"valid handoff" is honestly asymmetric — AHP enforces structure
+(`valid_schema`), the baseline can only be checked for critical-fact
+presence. Each run's `config.yaml` records `protocol: ahp|baseline`.
+
 ### Telemetry (Issue #17)
 
 `telemetry/models.py` implements strongly-typed event models shared by every
