@@ -64,6 +64,7 @@ class AsyncJSONLEventSink(EventSink):
         self._writer: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
+        self._start_lock = asyncio.Lock()
         self._error: BaseException | None = None
         self._emitted = 0
         self._written = 0
@@ -74,24 +75,35 @@ class AsyncJSONLEventSink(EventSink):
     # -- lifecycle -----------------------------------------------------------
 
     async def start(self) -> None:
-        """Open the file and launch the writer task. Safe to call twice."""
+        """Open the file and launch the writer task. Safe to call twice.
+
+        Concurrent first ``emit`` calls race here: without the lock, two
+        callers both pass the ``_started`` check across the ``to_thread``
+        await and each spawn a writer, orphaning one (exposed by R-08's
+        concurrent composition; ``aclose`` then hangs on the orphan).
+        """
 
         if self._closed:
             raise RuntimeError("telemetry sink is closed")
         if self._started:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = await asyncio.to_thread(
-            self.path.open,
-            "a",
-            encoding="utf-8",
-            newline="\n",
-        )
-        self._started = True
-        self._writer = asyncio.create_task(
-            self._run_writer(),
-            name=f"telemetry-sink-{self.path.name}",
-        )
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError("telemetry sink is closed")
+            if self._started:
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._handle = await asyncio.to_thread(
+                self.path.open,
+                "a",
+                encoding="utf-8",
+                newline="\n",
+            )
+            self._started = True
+            self._writer = asyncio.create_task(
+                self._run_writer(),
+                name=f"telemetry-sink-{self.path.name}",
+            )
 
     async def emit(self, event: Event) -> None:
         """Queue ``event`` without touching the filesystem.

@@ -1,9 +1,17 @@
-experiment_test:
-  mode: closed_loop
-  n_tasks: 20
-  concurrency: 5
-  max_tasks: null
-  max_time_s: null
-
-workflow_fn: _workflow_stub
-tasks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+# Single-run bench config for `python -m bench.run_workload` (R-08).
+# This replaces the previous dangling `workflow_fn: _workflow_stub` stub,
+# which no code consumed. Point base_url at a mock server
+# (`python -m engine.mock_server`) or a Docker engine (docker/launch_engine.sh).
+workflow: support_chain
+dataset_path: data/support_tickets.jsonl
+engine: mock
+base_url: http://127.0.0.1:8001/v1
+model: mock-model
+mode: closed_loop
+concurrency: 5
+n_tasks: 20
+seed: 1
+per_workflow_timeout_s: 60.0
+warmup_tasks: 0
+scrape_engine_metrics: false
+sample_gpu: false

@@ -75,6 +75,9 @@ class WorkflowEvent(Event):
     event_type: Literal["started", "completed", "failed"]
     workflow_id: str
     detail: str = ""
+    #: ``True`` for warm-up tasks, which analysis must exclude from summaries
+    #: (R-08). Defaulted so events written before the field existed validate.
+    warmup: bool = False
 
 
 class LLMCallEvent(Event):
@@ -111,6 +114,34 @@ class SystemEvent(ProtocolEvent):
     severity: Severity = "error"
 
 
+class EngineMetricsEvent(Event):
+    """One Prometheus scrape sample (R-08 sink; populated by R-09's scraper).
+
+    Gauge values are carried in a typed ``dict[str, float]`` rather than as
+    top-level fields, so engine-specific metric names never need to widen the
+    ``extra="forbid"`` envelope and new engines cannot break validation.
+    """
+
+    event_type: Literal["engine.metrics"] = "engine.metrics"
+    concurrency: str | None = None
+    values: dict[str, float] = Field(default_factory=dict)
+
+
+class GPUMetricsEvent(Event):
+    """One NVML sample (R-08 sink; populated by R-11's sampler).
+
+    Memory is recorded in **bytes** (what NVML reports); consumers convert to
+    MiB explicitly instead of trusting a mislabelled ``*_mb`` field.
+    """
+
+    event_type: Literal["gpu.metrics"] = "gpu.metrics"
+    device_index: int = Field(default=0, ge=0)
+    concurrency: str | None = None
+    gpu_memory_used_bytes: int | None = Field(default=None, ge=0)
+    gpu_memory_total_bytes: int | None = Field(default=None, ge=0)
+    gpu_utilization_percent: float | None = Field(default=None, ge=0, le=100)
+
+
 def parse_event(data: Event | str | bytes | Mapping[str, Any]) -> Event:
     """Validate one persisted event into its narrowest matching model.
 
@@ -140,6 +171,10 @@ def parse_event(data: Event | str | bytes | Mapping[str, Any]) -> Event:
         model = HandoffEvent
     elif event_type in SYSTEM_EVENT_TYPES or event_type.startswith("system."):
         model = SystemEvent
+    elif event_type == "engine.metrics":
+        model = EngineMetricsEvent
+    elif event_type == "gpu.metrics":
+        model = GPUMetricsEvent
     else:
         model = ProtocolEvent
     return model.model_validate(payload)
@@ -164,6 +199,8 @@ def load_events(path: str | Path) -> list[Event]:
 __all__ = [
     "SYSTEM_EVENT_TYPES",
     "WORKFLOW_EVENT_TYPES",
+    "EngineMetricsEvent",
+    "GPUMetricsEvent",
     "HandoffEvent",
     "LLMCallEvent",
     "ProtocolEvent",
