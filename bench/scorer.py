@@ -204,7 +204,7 @@ _COMPARATORS: dict[str, Callable[[Any, Any], tuple[str, str]]] = {
     "bug_fix_loop": score_bugfix_result,
 }
 
-_LOADERS = {
+_LOADERS: dict[str, Callable[[Any], list[Any]]] = {
     "support_chain": load_support_tickets,
     "research_fork_join": load_research_topics,
     "bug_fix_loop": load_bug_reports,
