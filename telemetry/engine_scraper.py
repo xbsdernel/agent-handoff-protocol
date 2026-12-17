@@ -205,7 +205,7 @@ async def launch_engine_scraper(
     Returns ``(scraper, sink)`` so the caller can ``await scraper.stop()``
     when the experiment ends.
     """
-    sink = ctx.event_sink()  # wired to the run's event sink
+    sink = ctx.engine_metrics_sink()  # wired to the run's engine_metrics.jsonl (R-08)
     scraper = EngineScraper(sink=sink, url=url, concurrency=concurrency)
     await scraper.start()
     return scraper, sink

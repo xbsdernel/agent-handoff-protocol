@@ -285,6 +285,35 @@ print(result.outcome, result.developer_attempts, result.tests_passed)
 repeat an ineffective patch. `BugFixRunResult.matches_ground_truth` checks the
 terminal status, the developer attempt count and the escalation reason.
 
+### Running a workload end to end (R-08)
+
+`bench/run_workload.py` is the single-run composition layer: it creates a
+`RunContext`, starts the events sink (and optionally the engine/GPU metric
+collectors), drives one workflow over a dataset through the workload driver,
+and always tears everything down afterwards.
+
+```bash
+python -m bench.run_workload --config configs/experiment_test.yaml \
+    --engine-url http://127.0.0.1:8001/v1 --output-dir runs/
+```
+
+Flags (`--engine-url`, `--output-dir`, `--workflow`, `--model`, `--n-tasks`,
+`--concurrency`) override the YAML config (`bench/run_config.py:RunConfig`).
+The exit code is non-zero only for fatal infrastructure errors (invalid
+config, uncreatable run directory, unreachable engine); individual task
+failures still exit 0. Each run directory contains:
+
+| File | Contents |
+|---|---|
+| `config.yaml`, `environment.json` | validated config dump and reproducibility metadata |
+| `events.jsonl` | typed telemetry events, including per-task `WorkflowEvent` started/completed/failed (`warmup` marks warm-up tasks) |
+| `engine_metrics.jsonl`, `gpu_metrics.jsonl` | metric samples via `RunContext.engine_metrics_sink()` / `gpu_metrics_sink()` |
+| `results.jsonl` | one line per task: `{task_id, workflow, status, warmup, started_ns, finished_ns, final_result, error, matches_ground_truth}` |
+| `summary.json` | status counts; `telemetry_health.json` | R-07 sink/collector counters |
+
+Warm-up tasks (`warmup_tasks`) run first and are flagged in both
+`results.jsonl` and `WorkflowEvent`s so analysis can exclude them.
+
 ### Telemetry (Issue #17)
 
 `telemetry/models.py` implements strongly-typed event models shared by every

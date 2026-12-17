@@ -40,6 +40,26 @@ async def test_emit_queues_without_io() -> None:
     await sink.aclose()
 
 
+async def test_concurrent_first_emits_single_writer() -> None:
+    """Concurrent first emits must not spawn orphan writer tasks (R-08).
+
+    Regression: ``start()`` checked ``_started`` before awaiting the file
+    open, so simultaneous first emits each created a writer task; the
+    orphaned writer then made ``aclose()`` hang forever.
+    """
+
+    path = _sink_path("concurrent_first")
+    sink = AsyncJSONLEventSink(path, run_id="test-run")
+    events = [LLMCallEvent(event_type="llm_call", run_id="test-run") for _ in range(10)]
+
+    await asyncio.gather(*(sink.emit(event) for event in events))
+    await asyncio.wait_for(sink.aclose(), timeout=5.0)
+
+    assert sink.stats()["written"] == 10
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 10
+
+
 async def test_flush_drains_queue() -> None:
     """flush must wait until every accepted event is written to disk."""
     path = _sink_path("flush_drains")

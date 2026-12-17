@@ -205,6 +205,18 @@ class RunContext:
     def gpu_metrics_path(self) -> Path:
         return self.path / "gpu_metrics.jsonl"
 
+    @property
+    def results_path(self) -> Path:
+        return self.path / "results.jsonl"
+
+    @property
+    def summary_path(self) -> Path:
+        return self.path / "summary.json"
+
+    @property
+    def telemetry_health_path(self) -> Path:
+        return self.path / "telemetry_health.json"
+
     # -- telemetry -----------------------------------------------------------
 
     def event_sink(self, **kwargs: Any) -> AsyncJSONLEventSink:
@@ -212,6 +224,27 @@ class RunContext:
 
         kwargs.setdefault("run_id", self.run_id)
         return AsyncJSONLEventSink(self.events_path, **kwargs)
+
+    def engine_metrics_sink(self, **kwargs: Any) -> AsyncJSONLEventSink:
+        """Return a sink wired to this run's ``engine_metrics.jsonl`` (R-08)."""
+
+        kwargs.setdefault("run_id", self.run_id)
+        return AsyncJSONLEventSink(self.engine_metrics_path, **kwargs)
+
+    def gpu_metrics_sink(self, **kwargs: Any) -> AsyncJSONLEventSink:
+        """Return a sink wired to this run's ``gpu_metrics.jsonl`` (R-08)."""
+
+        kwargs.setdefault("run_id", self.run_id)
+        return AsyncJSONLEventSink(self.gpu_metrics_path, **kwargs)
+
+    def metric_sink(self, kind: str, **kwargs: Any) -> AsyncJSONLEventSink:
+        """Return the metric sink for ``kind`` (``engine`` or ``gpu``)."""
+
+        if kind == "engine":
+            return self.engine_metrics_sink(**kwargs)
+        if kind == "gpu":
+            return self.gpu_metrics_sink(**kwargs)
+        raise ValueError(f"unknown metric sink kind {kind!r}; expected 'engine' or 'gpu'")
 
     def load_events(self) -> list[Event]:
         """Re-validate every event written to this run."""
