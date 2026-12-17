@@ -7,6 +7,8 @@ visibility/counting behaviour. No network, GPU or Docker is required.
 from __future__ import annotations
 
 import logging
+import sys
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -166,3 +168,33 @@ async def test_sampler_counts_invalid_events(
         if record.name == "telemetry.safe_emit" and record.levelno == logging.ERROR
     ]
     assert len(errors) == 1
+
+
+async def test_sampler_stop_logs_shutdown_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing ``nvmlShutdown`` is logged, not silently swallowed (R-07 AC)."""
+
+    fake_pynvml = ModuleType("pynvml")
+
+    def fail_shutdown() -> None:
+        raise RuntimeError("nvml shutdown exploded")
+
+    fake_pynvml.nvmlShutdown = fail_shutdown  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+
+    sampler = GPUSampler(_RecordingSink())  # type: ignore[arg-type]
+    sampler._initialised = True
+
+    with caplog.at_level(logging.WARNING, logger="telemetry.gpu_sampler"):
+        await sampler.stop()
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "telemetry.gpu_sampler" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "shutdown failed" in warnings[0].getMessage()
+    assert "nvml shutdown exploded" in warnings[0].getMessage()
