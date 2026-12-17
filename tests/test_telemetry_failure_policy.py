@@ -147,7 +147,11 @@ async def test_sampler_counts_invalid_events(
     sink = _RecordingSink()
     sampler = GPUSampler(sink)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(sampler, "_read_nvml", lambda: {"gpu_memory_used_mb": 1})
+    monkeypatch.setattr(
+        sampler,
+        "_read_all_devices",
+        lambda: [{"device_index": 0, "memory_used_bytes": -1}],
+    )
 
     async def stop_after_one(_delay: float) -> None:
         sampler._running = False

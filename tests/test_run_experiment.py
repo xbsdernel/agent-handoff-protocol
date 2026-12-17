@@ -151,9 +151,11 @@ async def test_metric_sinks_round_trip(tmp_path: Path) -> None:
         GPUMetricsEvent(
             run_id=ctx.run_id,
             device_index=1,
-            gpu_memory_used_bytes=8 * 1024**3,
-            gpu_memory_total_bytes=24 * 1024**3,
-            gpu_utilization_percent=42.0,
+            memory_used_bytes=8 * 1024**3,
+            memory_total_bytes=24 * 1024**3,
+            memory_used_mib=8192.0,
+            memory_total_mib=24576.0,
+            utilization_percent=42.0,
         )
     )
     await engine_sink.aclose()
@@ -173,7 +175,8 @@ async def test_metric_sinks_round_trip(tmp_path: Path) -> None:
     assert engine_events[0].engine_name == "vllm"
     assert isinstance(gpu_events[0], GPUMetricsEvent)
     assert gpu_events[0].device_index == 1
-    assert gpu_events[0].gpu_memory_used_bytes == 8 * 1024**3
+    assert gpu_events[0].memory_used_bytes == 8 * 1024**3
+    assert gpu_events[0].memory_used_mib == 8192.0
 
     # metric_sink(kind) resolves to the same files; unknown kinds raise.
     assert ctx.metric_sink("engine").path == ctx.engine_metrics_path
