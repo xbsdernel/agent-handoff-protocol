@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from telemetry.models import Event, LLMCallEvent, ProtocolEvent, SystemEvent
+from telemetry.models import Event, LLMCallEvent, ProtocolEvent
 from telemetry.sink import AsyncJSONLEventSink
 
 
@@ -88,6 +88,10 @@ async def test_aclose_stops_writer() -> None:
     await sink.start()
     await sink.emit(event)
     await sink.aclose()
+    assert sink.written == 1
+    assert sink._writer is not None and sink._writer.done()
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
     # Second aclose must be safe (no-op)
     await sink.aclose()
 
@@ -100,7 +104,9 @@ async def test_aclose_after_flush() -> None:
     await sink.start()
     await sink.emit(event)
     await sink.flush()
+    assert sink.written == 1
     await sink.aclose()
+    assert sink._writer is not None and sink._writer.done()
 
 
 # ---------------------------------------------------------------------------
@@ -444,15 +450,3 @@ async def test_single_warning_per_failure_kind(caplog: pytest.LogCaptureFixture)
     assert len(warnings) == 1
     assert "writer failed" in warnings[0].getMessage()
     await asyncio.wait_for(sink.aclose(), timeout=2.0)
-
-
-# ---------------------------------------------------------------------------
-# Helper: system_error constructor
-# ---------------------------------------------------------------------------
-
-
-def system_error(detail: str = "") -> SystemEvent:
-    """Convenience constructor for a SystemEvent with severity='error'."""
-    return SystemEvent(
-        event_type="system.error", severity="error", run_id="test-run", detail=detail
-    )  # type: ignore[arg-expr]

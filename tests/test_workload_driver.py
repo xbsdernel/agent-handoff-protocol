@@ -449,16 +449,34 @@ async def test_open_loop_basic() -> None:
 
 @pytest.mark.asyncio
 async def test_open_loop_different_seed() -> None:
-    """Different seeds produce different arrival schedules."""
+    """Different seeds produce different arrival schedules (and dispatches)."""
     tasks = list(range(10))
     schedule_a = poisson_arrival_offsets(len(tasks), 200.0, seed=1)
     schedule_b = poisson_arrival_offsets(len(tasks), 200.0, seed=123)
     assert schedule_a != schedule_b
 
-    results_a = await run_open_loop(_stub_workflow, tasks, arrival_rate_lambda=200.0, seed=1)
-    results_b = await run_open_loop(_stub_workflow, tasks, arrival_rate_lambda=200.0, seed=123)
-    assert len(results_a) == 10
-    assert len(results_b) == 10
+    dispatched_a: list[float] = []
+    dispatched_b: list[float] = []
+    results_a = await run_open_loop(
+        _stub_workflow,
+        tasks,
+        arrival_rate_lambda=200.0,
+        seed=1,
+        on_dispatch=lambda _idx, off: dispatched_a.append(off),
+    )
+    results_b = await run_open_loop(
+        _stub_workflow,
+        tasks,
+        arrival_rate_lambda=200.0,
+        seed=123,
+        on_dispatch=lambda _idx, off: dispatched_b.append(off),
+    )
+    assert [r["status"] for r in results_a] == ["OK"] * 10
+    assert [r["status"] for r in results_b] == ["OK"] * 10
+    # Realised dispatch offsets match each seed's schedule and differ.
+    assert dispatched_a == schedule_a
+    assert dispatched_b == schedule_b
+    assert dispatched_a != dispatched_b
 
 
 # ---------------------------------------------------------------------------

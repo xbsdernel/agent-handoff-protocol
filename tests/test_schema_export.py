@@ -91,7 +91,9 @@ def test_generated_samples_validate_against_models(name: str, model: type) -> No
 
     sample = sample_from_schema(schema)
 
-    model.model_validate(sample)
+    validated = model.model_validate(sample)
+    assert isinstance(validated, model)
+    assert sample["type"] in {"HANDOFF", "ACK", "NEED_INFO", "DONE"}
 
 
 def test_union_schema_sample_is_a_valid_message() -> None:

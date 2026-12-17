@@ -10,6 +10,7 @@ import asyncio
 from typing import Any
 
 import pytest
+from conftest import FailingSink as _FailingSink
 
 from ahp.models import (
     AckMessage,
@@ -48,16 +49,6 @@ class RecordingSink(EventSink):
 
     def of_type(self, event_type: str) -> list[Event]:
         return [event for event in self.events if event.event_type == event_type]
-
-
-class _FailingSink(EventSink):
-    """Sink that always raises an operational failure."""
-
-    async def emit(self, event: Event) -> None:
-        raise RuntimeError("telemetry writer failed")
-
-    async def flush(self) -> None:
-        return None
 
 
 def make_handoff(
