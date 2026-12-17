@@ -114,6 +114,9 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 ```bash
 uv sync                       # create .venv and install locked dependencies
 uv run pytest                 # run the test suite
+uv run --with pytest-cov pytest -q --cov=ahp --cov=bench --cov=engine --cov=harness --cov=telemetry --cov-fail-under=85
+                              # CI also enforces >=85% line coverage of shipped
+                              # packages (measured baseline 90% on 2026-12-17, CI run 50176999638)
 uv run ruff check . --exclude tests/test_run_context.py --exclude tests/test_telemetry_models.py
                               # lint (two user-owned test files excluded; see issue #32)
 uv run ruff format --check . --exclude tests/test_run_context.py --exclude tests/test_telemetry_models.py

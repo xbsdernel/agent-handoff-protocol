@@ -41,5 +41,8 @@ jobs:
       - name: Type check (mypy, scope in pyproject.toml)
         run: uv run --frozen --with mypy mypy
 
-      - name: Tests
-        run: uv run --frozen pytest -q
+      - name: Tests with coverage
+        run: >
+          uv run --frozen --with pytest-cov pytest -q
+          --cov=ahp --cov=bench --cov=engine --cov=harness --cov=telemetry
+          --cov-report=term --cov-fail-under=85

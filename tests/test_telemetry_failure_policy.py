@@ -12,6 +12,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from conftest import FailingSink
 
 from telemetry.engine_scraper import EngineScraper
 from telemetry.gpu_sampler import GPUSampler
@@ -34,14 +35,6 @@ class _RecordingSink(EventSink):
 
     def note_invalid_event(self) -> None:
         self.invalid += 1
-
-
-class _WriterFailingSink(EventSink):
-    async def emit(self, event: Event) -> None:
-        raise RuntimeError("telemetry writer failed")
-
-    async def flush(self) -> None:
-        return None
 
 
 class _ProgrammingErrorSink(EventSink):
@@ -70,7 +63,7 @@ def _event() -> LLMCallEvent:
 async def test_safe_emit_swallows_writer_failure() -> None:
     """Operational sink failures are swallowed (fail-open)."""
 
-    assert await safe_emit(_WriterFailingSink(), _event()) is False
+    assert await safe_emit(FailingSink(), _event()) is False
 
 
 async def test_safe_emit_propagates_programming_errors(

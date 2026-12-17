@@ -74,3 +74,10 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["ahp", "ahp.*", "harness", "harness.*"]
 follow_imports = "silent"
+
+[tool.coverage.run]
+source = ["ahp", "bench", "engine", "harness", "telemetry"]
+omit = ["tests/*", "*/__init__.py"]
+
+[tool.coverage.report]
+show_missing = true

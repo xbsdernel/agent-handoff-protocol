@@ -32,7 +32,9 @@ def _discover_modules() -> list[str]:
 def test_every_module_imports(module_name: str) -> None:
     """Importing a shipped module must never raise ``ImportError``."""
 
-    importlib.import_module(module_name)
+    module = importlib.import_module(module_name)
+    assert module is not None
+    assert module.__name__ == module_name
 
 
 def _project_config() -> dict:
