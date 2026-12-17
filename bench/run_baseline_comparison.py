@@ -67,7 +67,7 @@ async def _run_ahp_arm(
     llm_factory: LLMFactory,
     output_dir: Path,
     concurrency: int,
-) -> tuple[Path, dict[str, Any], dict[str, str]]:
+) -> tuple[Path, list[dict[str, Any]], dict[str, list[str]]]:
     ctx = RunContext.create(
         run_id="ahp",
         root=output_dir,
