@@ -1,6 +1,6 @@
 # Audit Remediation Progress
 
-**Base:** `main` @ `b0d5eee` (P0 via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`; P1 Wave 2 via [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) @ `69ab771`; P1 Wave 3 via [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) @ `b0d5eee`).
+**Base:** `main` @ `5232b86` (P0 via [#57](https://github.com/xbsdernel/agent-handoff-protocol/pull/57) @ `d8ba852`; P1 Wave 1 via [#58](https://github.com/xbsdernel/agent-handoff-protocol/pull/58) @ `6bd9bd6`; P1 Wave 2 via [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) @ `69ab771`; P1 Wave 3 via [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) @ `b0d5eee`; P2 prerequisite R-07 via [#64](https://github.com/xbsdernel/agent-handoff-protocol/pull/64) @ `eac4726` and closeout [#65](https://github.com/xbsdernel/agent-handoff-protocol/pull/65) @ `5232b86`).
 **Scope:** P0 complete. P1 in progress. R-10 and R-23 remain paused pending real engines / Docker / GPU / image tags.
 
 ## Progress (P1)
@@ -12,9 +12,10 @@
 | R-04 | P1 | **Done (closed #29)** | — | — | `tests/test_telemetry_sink.py` | pre-existing (`3a651f8`) |
 | R-12 | P1 | **Done (closed)** | `p1/wave-2-duckdb-pipeline` | [#60](https://github.com/xbsdernel/agent-handoff-protocol/pull/60) | `tests/test_duckdb_pipeline.py` — 9 passed; 100k in 0.509 s | `69ab771` |
 | R-06 | P1 | **Done (closed)** | `p1/wave-3-workflow-isolation` | [#62](https://github.com/xbsdernel/agent-handoff-protocol/pull/62) | targeted 183 passed; full suite 518 | `b0d5eee` |
-| R-08 | P1 | Blocked on R-07 (P2) | — | — | — | — |
-| R-09 | P1 | Blocked on R-07, R-08 | — | — | — | — |
-| R-11 | P1 | Blocked on R-07, R-08 | — | — | — | — |
+| R-07 | P2 | **Done (closed #39)** | `p1/wave-4-telemetry-failure-policy` (+ closeout `p1/wave-4b-gpu-stop-logging`) | [#64](https://github.com/xbsdernel/agent-handoff-protocol/pull/64), [#65](https://github.com/xbsdernel/agent-handoff-protocol/pull/65) | targeted 66 passed; full suite 528 | `eac4726`, `5232b86` |
+| R-08 | P1 | **Ready** (deps done; see decision note) | — | — | — | — |
+| R-09 | P1 | Blocked on R-08 | — | — | — | — |
+| R-11 | P1 | Blocked on R-08 | — | — | — | — |
 | R-13 | P1 | Blocked on R-08 (R-12 done) | — | — | — | — |
 | R-14 | P1 | Blocked on R-08 | — | — | — | — |
 | R-19 | P1 | Blocked on R-02, R-17 (P2) | — | — | — | — |
@@ -25,7 +26,9 @@
 | R-10 | P2 | **Paused (unverified)** | — | — | — | — |
 | R-23 | P2 | **Paused (unverified)** | — | — | — | — |
 
-**P2 prerequisites that gate P1 work:** R-07 (#39, telemetry failure policy → R-08/R-09/R-11), R-17 (#44, closed-loop hardening → R-19/R-21), R-02 (#32, mypy + CI → R-19/R-20). Any inclusion of these will be labelled explicitly, not folded silently into a P1 PR.
+**P2 prerequisites that gate P1 work:** R-07 (#39, telemetry failure policy → R-08/R-09/R-11) **done** via #64/#65; R-17 (#44, closed-loop hardening → R-19, and R-21) and R-02 (#32, mypy + CI → R-19/R-20) remain. Any inclusion of these will be labelled explicitly, not folded silently into a P1 PR.
+
+**R-08/R-17 dependency decision (recorded on #43):** `manifest.tsv` lists R-08 deps as R-01, R-03, R-06, R-07, while R-17's issue file claims R-17 is "required by R-08". R-08's own §10 states it should land before R-15..R-17 are finished and that driver fixes can land independently. Analysis: no R-08 AC requires R-17's driver `on_result` hook, driver-side timeout, or arbitrary-id result indexing — the orchestrator emits workflow events itself, applies `per_workflow_timeout_s` in its per-task wrapper, and passes contiguous task ids. **Decision: R-08 proceeds independently; R-17 remains required for R-19.** Backlog files were not edited to hide the discrepancy.
 
 ## Completed P0
 
@@ -73,6 +76,18 @@
 | 20-run stress | 20 concurrent runs match sequential baseline (bounded 30 s) |
 | Dropped branch | only the affected run times out; the other completes |
 | Shared-client attribution | distinct `workflow_id` + `agent_name` per run; per-call override honoured |
+| `ruff check` / `ruff format --check` touched files | clean |
+
+## Wave 4 evidence (R-07, P2 prerequisite)
+
+| Check | Result |
+|---|---|
+| Targeted sink/policy/client/router tests | **66 passed** (PR #64) |
+| Full suite (clean `runs/`) | **527 passed** after #64; **528 passed** after closeout #65 (+1 test) |
+| Dropped accounting | 5 emitted / 0 written / 5 dropped after writer failure; exactly 1 warning per failure kind |
+| Hot-path survival | client and router complete normally with a failed sink (`safe_emit`) |
+| Programming errors | logged at ERROR, counted `invalid_events`, re-raised by helper; collectors count and continue |
+| Closeout | last bare `except Exception: pass` (`GPUSampler.stop()` shutdown) now logs WARNING — `test_sampler_stop_logs_shutdown_failure` |
 | `ruff check` / `ruff format --check` touched files | clean |
 
 ## Limitations / caveats
