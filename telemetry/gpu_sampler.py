@@ -102,8 +102,8 @@ class GPUSampler:
                 import pynvml
 
                 pynvml.nvmlShutdown()
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup, but visible
+                logger.warning("GPU sampler shutdown failed: %s", exc)
 
     def stats(self) -> dict[str, int]:
         """Return sample/failure/invalid-event counters for health reporting."""
