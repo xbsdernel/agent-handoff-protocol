@@ -114,8 +114,10 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 ```bash
 uv sync                       # create .venv and install locked dependencies
 uv run pytest                 # run the test suite
-uv run ruff check .           # lint
-uv run ruff format --check .  # verify formatting
+uv run ruff check . --exclude tests/test_run_context.py --exclude tests/test_telemetry_models.py
+                              # lint (two user-owned test files excluded; see issue #32)
+uv run ruff format --check . --exclude tests/test_run_context.py --exclude tests/test_telemetry_models.py
+uv run --with mypy mypy       # type-check the declared scope in pyproject.toml [tool.mypy]
 uv run python -m ahp.schema_export   # regenerate schemas/*.schema.json
 ```
 

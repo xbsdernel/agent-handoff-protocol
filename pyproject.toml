@@ -55,3 +55,9 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["ahp", "bench", "engine", "harness", "telemetry"]
+warn_unused_ignores = false
+exclude = ["tests/test_run_context\\.py$", "tests/test_telemetry_models\\.py$"]
