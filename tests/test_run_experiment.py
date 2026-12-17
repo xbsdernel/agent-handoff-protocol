@@ -142,7 +142,8 @@ async def test_metric_sinks_round_trip(tmp_path: Path) -> None:
     await engine_sink.emit(
         EngineMetricsEvent(
             run_id=ctx.run_id,
-            concurrency="3",
+            engine_name="vllm",
+            num_requests_running=2.0,
             values={"vllm:num_requests_running": 2.0},
         )
     )
@@ -168,6 +169,8 @@ async def test_metric_sinks_round_trip(tmp_path: Path) -> None:
     ]
     assert isinstance(engine_events[0], EngineMetricsEvent)
     assert engine_events[0].values == {"vllm:num_requests_running": 2.0}
+    assert engine_events[0].num_requests_running == 2.0
+    assert engine_events[0].engine_name == "vllm"
     assert isinstance(gpu_events[0], GPUMetricsEvent)
     assert gpu_events[0].device_index == 1
     assert gpu_events[0].gpu_memory_used_bytes == 8 * 1024**3
