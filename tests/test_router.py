@@ -470,3 +470,188 @@ async def test_router_survives_failed_sink() -> None:
         await router.stop()
 
     assert result.final_result == {"decision": "refund", "amount": 20}
+
+
+# ---------------------------------------------------------------------------
+# R-18: handler concurrency / ACK decoupling
+# ---------------------------------------------------------------------------
+
+
+async def test_concurrent_conversations_overlap_with_bound() -> None:
+    """Bound 8: 8 concurrent conversations overlap fully, < 0.6 s total."""
+    import time
+
+    router = InProcessRouter(
+        RouterConfig(ack_timeout_s=5.0, max_retries=0, max_concurrent_handlers_per_agent=8),
+        run_id="r18-test",
+    )
+    state = {"cur": 0, "peak": 0}
+
+    async def worker(message: Any) -> DoneMessage:
+        state["cur"] += 1
+        state["peak"] = max(state["peak"], state["cur"])
+        try:
+            await asyncio.sleep(0.25)
+        finally:
+            state["cur"] -= 1
+        return make_done(message.conversation_id, from_agent="worker")
+
+    router.register_agent("worker", worker)
+    start = time.perf_counter()
+    try:
+        results = await asyncio.gather(
+            *(
+                router.run_workflow(make_handoff(f"c{i}", to_agent="worker"), timeout_s=10.0)
+                for i in range(8)
+            )
+        )
+    finally:
+        await router.stop()
+
+    assert len(results) == 8
+    assert state["peak"] == 8
+    assert time.perf_counter() - start < 0.6
+
+
+async def test_default_is_serial_compatible() -> None:
+    """Default bound (1) preserves serial handler execution."""
+    router = InProcessRouter(RouterConfig(ack_timeout_s=5.0, max_retries=0), run_id="r18-test")
+    state = {"cur": 0, "peak": 0}
+
+    async def worker(message: Any) -> DoneMessage:
+        state["cur"] += 1
+        state["peak"] = max(state["peak"], state["cur"])
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            state["cur"] -= 1
+        return make_done(message.conversation_id, from_agent="worker")
+
+    router.register_agent("worker", worker)
+    try:
+        results = await asyncio.gather(
+            *(
+                router.run_workflow(make_handoff(f"s{i}", to_agent="worker"), timeout_s=10.0)
+                for i in range(4)
+            )
+        )
+    finally:
+        await router.stop()
+
+    assert len(results) == 4
+    assert state["peak"] == 1
+
+
+async def test_no_spurious_ack_timeout_under_load() -> None:
+    """Bound 8, ack_timeout 0.5s, healthy 0.25s handler: all workflows ok."""
+    router = InProcessRouter(
+        RouterConfig(ack_timeout_s=0.5, max_retries=0, max_concurrent_handlers_per_agent=8),
+        run_id="r18-test",
+    )
+
+    async def worker(message: Any) -> DoneMessage:
+        await asyncio.sleep(0.25)
+        return make_done(message.conversation_id, from_agent="worker")
+
+    router.register_agent("worker", worker)
+    try:
+        results = await asyncio.gather(
+            *(
+                router.run_workflow(make_handoff(f"a{i}", to_agent="worker"), timeout_s=10.0)
+                for i in range(8)
+            )
+        )
+    finally:
+        await router.stop()
+
+    assert len(results) == 8
+
+
+async def test_ack_not_delayed_by_other_handlers() -> None:
+    """A fast conversation gets its ACK while a slow handler is running."""
+    import time
+
+    router = InProcessRouter(RouterConfig(ack_timeout_s=5.0, max_retries=0), run_id="r18-test")
+    release = asyncio.Event()
+
+    async def worker(message: Any) -> DoneMessage:
+        if message.conversation_id == "slow":
+            await release.wait()
+        return make_done(message.conversation_id, from_agent="worker")
+
+    router.register_agent("worker", worker)
+    await router.start()
+    slow_task = asyncio.create_task(
+        router.run_workflow(make_handoff("slow", to_agent="worker"), timeout_s=10.0)
+    )
+    await asyncio.sleep(0.2)  # slow handler is now running
+    start = time.perf_counter()
+    try:
+        ack = await router.send_and_wait_ack(make_handoff("fast", to_agent="worker"))
+        elapsed = time.perf_counter() - start
+    finally:
+        release.set()
+        await slow_task
+        await router.stop()
+
+    assert ack.acknowledged_message_id is not None
+    assert elapsed < 0.5
+
+
+async def test_per_conversation_order_preserved() -> None:
+    """Same-conversation handlers run in delivery order despite the bound."""
+    router = InProcessRouter(
+        RouterConfig(ack_timeout_s=5.0, max_retries=0, max_concurrent_handlers_per_agent=8),
+        run_id="r18-test",
+    )
+    observed: list[int] = []
+    delays = {0: 0.15, 1: 0.01, 2: 0.05}
+
+    async def worker(message: Any) -> None:
+        seq = int(message.facts["seq"])
+        await asyncio.sleep(delays[seq])
+        observed.append(seq)
+        return None
+
+    router.register_agent("worker", worker)
+    await router.start()
+    try:
+        for seq in range(3):
+            await router.send(make_handoff("ordered", to_agent="worker", facts={"seq": seq}))
+        await asyncio.sleep(0.5)
+    finally:
+        await router.stop()
+
+    assert observed == [0, 1, 2]
+
+
+async def test_stop_cancels_inflight_handlers() -> None:
+    """stop() cancels in-flight handlers promptly and leaks nothing."""
+    import time
+
+    before = asyncio.all_tasks()
+    router = InProcessRouter(RouterConfig(ack_timeout_s=5.0, max_retries=0), run_id="r18-test")
+
+    async def worker(message: Any) -> DoneMessage:
+        await asyncio.sleep(100)
+        return make_done(message.conversation_id, from_agent="worker")
+
+    router.register_agent("worker", worker)
+    await router.start()
+    task = asyncio.create_task(
+        router.run_workflow(make_handoff("hang", to_agent="worker"), timeout_s=30.0)
+    )
+    await asyncio.sleep(0.2)
+    start = time.perf_counter()
+    await router.stop()
+    elapsed = time.perf_counter() - start
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert elapsed < 1.0
+    assert asyncio.all_tasks() == before
+
+
+def test_invalid_concurrency_bound_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        RouterConfig(max_concurrent_handlers_per_agent=0)
