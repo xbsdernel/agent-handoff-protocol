@@ -115,15 +115,21 @@ class SystemEvent(ProtocolEvent):
 
 
 class EngineMetricsEvent(Event):
-    """One Prometheus scrape sample (R-08 sink; populated by R-09's scraper).
+    """One Prometheus scrape sample (R-09).
 
-    Gauge values are carried in a typed ``dict[str, float]`` rather than as
-    top-level fields, so engine-specific metric names never need to widen the
-    ``extra="forbid"`` envelope and new engines cannot break validation.
+    Carries the logical gauge fields every engine is mapped onto (see
+    ``telemetry/engine_scraper.py``'s per-engine metric map; verified names
+    are R-10's job) plus ``values`` with every aggregated series keyed by
+    logical name. There is deliberately **no** ``concurrency`` field: load
+    level comes from the run config, not from a scrape (R-09 §6).
     """
 
     event_type: Literal["engine.metrics"] = "engine.metrics"
-    concurrency: str | None = None
+    engine_name: str = "unknown"
+    num_requests_running: float | None = Field(default=None, ge=0)
+    num_requests_waiting: float | None = Field(default=None, ge=0)
+    kv_cache_usage: float | None = None
+    prefix_cache_hit_rate: float | None = None
     values: dict[str, float] = Field(default_factory=dict)
 
 
