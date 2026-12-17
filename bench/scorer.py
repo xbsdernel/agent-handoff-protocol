@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -197,13 +198,13 @@ def score_bugfix_result(report: BugReport, final_result: Any) -> tuple[str, str]
     return "SUCCESS", "outcome, attempts and escalation reason match ground truth"
 
 
-_COMPARATORS = {
+_COMPARATORS: dict[str, Callable[[Any, Any], tuple[str, str]]] = {
     "support_chain": score_support_result,
     "research_fork_join": score_research_result,
     "bug_fix_loop": score_bugfix_result,
 }
 
-_LOADERS = {
+_LOADERS: dict[str, Callable[[Any], list[Any]]] = {
     "support_chain": load_support_tickets,
     "research_fork_join": load_research_topics,
     "bug_fix_loop": load_bug_reports,
@@ -323,7 +324,7 @@ def score_run(
     if resolved_workflow not in _WORKFLOWS:
         raise ValueError(f"unknown workflow {resolved_workflow!r}")
 
-    tasks = _LOADERS[resolved_workflow](ds_path)
+    tasks: list[Any] = _LOADERS[resolved_workflow](ds_path)
     task_by_id = {task.task_id: task for task in tasks}
 
     record_by_id: dict[str, dict[str, Any]] = {}

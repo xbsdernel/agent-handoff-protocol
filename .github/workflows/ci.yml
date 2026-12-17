@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      # NOTE (R-02): tests/test_run_context.py and tests/test_telemetry_models.py
+      # are excluded from the lint/format gates below because they carry
+      # user-owned uncommitted cleanups that the remediation workflow must not
+      # overwrite. Every other file is gated. Remove these exclusions once the
+      # owner commits their cleanup (tracked on issue #32).
+      - name: Ruff check
+        run: >
+          uv run --frozen ruff check .
+          --exclude tests/test_run_context.py
+          --exclude tests/test_telemetry_models.py
+
+      - name: Ruff format
+        run: >
+          uv run --frozen ruff format --check .
+          --exclude tests/test_run_context.py
+          --exclude tests/test_telemetry_models.py
+
+      - name: Type check (mypy, scope in pyproject.toml)
+        run: uv run --frozen --with mypy mypy
+
+      - name: Tests
+        run: uv run --frozen pytest -q

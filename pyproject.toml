@@ -55,3 +55,22 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.12"
+# Declared scope (R-02): bench/engine/telemetry are typing-clean. ahp/ and
+# harness/ carry pre-existing typing debt (union-signature mismatches) that
+# is tracked on issue #32 follow-up and R-18; widen `files` as it is fixed.
+files = ["bench", "engine", "telemetry"]
+warn_unused_ignores = false
+exclude = ["tests/test_run_context\\.py$", "tests/test_telemetry_models\\.py$"]
+
+[[tool.mypy.overrides]]
+module = ["yaml", "jsonschema"]
+ignore_missing_imports = true
+
+# ahp/harness are imported by bench but are outside the declared typing
+# scope until their pre-existing union-signature debt is fixed (see #32).
+[[tool.mypy.overrides]]
+module = ["ahp", "ahp.*", "harness", "harness.*"]
+follow_imports = "silent"

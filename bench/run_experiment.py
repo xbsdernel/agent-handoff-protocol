@@ -54,7 +54,9 @@ LLMFactory = Callable[[EventSink, str], LLMClient]
 _WORKFLOW_NAMES = ("support_chain", "research_fork_join", "bug_fix_loop")
 
 
-def _load_tasks(config: RunConfig) -> tuple[list[Any], Callable[[Any], Any], str]:
+def _load_tasks(
+    config: RunConfig,
+) -> tuple[list[Any], Callable[[Any, Any], Any], Callable[[Any], str]]:
     """Return ``(tasks, run_one, task_id_of)`` for the configured workflow."""
 
     if config.workflow == "support_chain":
