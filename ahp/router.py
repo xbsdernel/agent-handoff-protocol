@@ -5,6 +5,16 @@ task per agent validates and delivers messages, acknowledges handoffs,
 increments hop counts, drops duplicates, applies ACK timeouts with bounded
 retries, and emits lifecycle events to an :class:`~telemetry.interfaces.EventSink`.
 
+Concurrency model (R-18): the consumer is a lightweight dispatcher — dedupe,
+state transitions and ACKs run inline, so ACK latency never depends on
+another conversation's handler duration. Handler invocations run as tracked
+tasks bounded per agent by
+``RouterConfig.max_concurrent_handlers_per_agent`` (default 1 = historical
+serial behaviour) and chained per conversation, so messages within one
+conversation are always handled in delivery order while different
+conversations may overlap up to the bound. ``stop()`` cancels consumers and
+in-flight handler tasks.
+
 Typical use::
 
     router = InProcessRouter(RouterConfig(max_hops=10), event_sink=sink)
@@ -91,13 +101,21 @@ class AgentError(RouterError):
 
 @dataclass(frozen=True, slots=True)
 class RouterConfig:
-    """Protocol limits. Defaults follow the AHP 1.0 specification."""
+    """Protocol limits. Defaults follow the AHP 1.0 specification.
+
+    ``max_concurrent_handlers_per_agent`` bounds how many handler invocations
+    may run concurrently for one agent (R-18). The default of 1 preserves the
+    historical serial behaviour; raise it to let different conversations to
+    the same agent overlap. Messages within one conversation are always
+    handled strictly in delivery order regardless of the bound.
+    """
 
     max_hops: int = 10
     ack_timeout_s: float = 30.0
     max_retries: int = 2
     retry_backoff_s: float = 0.0
     auto_ack: bool = True
+    max_concurrent_handlers_per_agent: int = 1
 
     def __post_init__(self) -> None:
         if self.max_hops < 0:
@@ -108,6 +126,8 @@ class RouterConfig:
             raise ValueError("max_retries must be >= 0")
         if self.retry_backoff_s < 0:
             raise ValueError("retry_backoff_s must be >= 0")
+        if self.max_concurrent_handlers_per_agent < 1:
+            raise ValueError("max_concurrent_handlers_per_agent must be >= 1")
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +176,10 @@ class InProcessRouter:
         self._pending_acks: dict[UUID, asyncio.Future[AckMessage]] = {}
         self._done_waiters: dict[str, asyncio.Future[DoneMessage]] = {}
         self._states: dict[str, WorkflowStateMachine] = {}
+        # R-18: per-agent handler concurrency bound + per-conversation chain.
+        self._handler_semaphores: dict[str, asyncio.Semaphore] = {}
+        self._handler_tasks: set[asyncio.Task[None]] = set()
+        self._conv_tail: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._started = False
         self._closed = False
 
@@ -173,6 +197,9 @@ class InProcessRouter:
 
         self._handlers[name] = handler
         self._queues[name] = asyncio.Queue()
+        self._handler_semaphores[name] = asyncio.Semaphore(
+            self.config.max_concurrent_handlers_per_agent
+        )
         if self._started:
             self._ensure_consumer(name)
 
@@ -182,15 +209,21 @@ class InProcessRouter:
         self._ensure_started()
 
     async def stop(self) -> None:
-        """Cancel consumers and pending waiters. Safe to call twice."""
+        """Cancel consumers and in-flight handlers. Safe to call twice."""
 
         self._closed = True
+        handler_tasks = list(self._handler_tasks)
+        self._handler_tasks.clear()
+        self._conv_tail.clear()
+        for task in handler_tasks:
+            task.cancel()
         tasks = list(self._consumers.values())
         self._consumers.clear()
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        everyone = [*tasks, *handler_tasks]
+        if everyone:
+            await asyncio.gather(*everyone, return_exceptions=True)
 
         for future in self._pending_acks.values():
             _discard_future(future)
@@ -536,21 +569,70 @@ class InProcessRouter:
             if self.config.auto_ack:
                 await self._acknowledge(message)
 
-        handler = self._handlers[agent_name]
+        # R-18: protocol work above (dedupe/state/ACK) already ran inline in
+        # the dispatcher, so ACKs are prompt regardless of handler duration.
+        # The (slow) handler invocation runs as a tracked task, bounded per
+        # agent and chained per conversation to preserve ordering.
+        self._spawn_handler(agent_name, message)
+
+    def _spawn_handler(self, agent_name: str, message: AHPMessage) -> None:
+        key = (agent_name, message.conversation_id)
+        predecessor = self._conv_tail.get(key)
+        task = asyncio.create_task(
+            self._run_handler(agent_name, message, predecessor),
+            name=f"ahp-handler-{agent_name}",
+        )
+        self._conv_tail[key] = task
+        self._handler_tasks.add(task)
+
+        def _cleanup(done: asyncio.Task[None], _key: tuple[str, str] = key) -> None:
+            self._handler_tasks.discard(done)
+            if self._conv_tail.get(_key) is done:
+                del self._conv_tail[_key]
+
+        task.add_done_callback(_cleanup)
+
+    async def _run_handler(
+        self,
+        agent_name: str,
+        message: AHPMessage,
+        predecessor: asyncio.Task[None] | None,
+    ) -> None:
+        conversation_id = message.conversation_id
         try:
-            reply = await handler(message)
+            if predecessor is not None and predecessor is not asyncio.current_task():
+                await asyncio.gather(predecessor, return_exceptions=True)
+            semaphore = self._handler_semaphores[agent_name]
+            async with semaphore:
+                handler = self._handlers[agent_name]
+                try:
+                    reply = await handler(message)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - converted to a protocol failure
+                    await self._emit(
+                        "agent.error",
+                        message=message,
+                        error_code=AHPErrorCode.AGENT_ERROR,
+                        detail=f"agent {agent_name!r} failed: {exc}",
+                    )
+                    await self._fail(
+                        conversation_id,
+                        AgentError(f"agent {agent_name!r} failed: {exc}"),
+                    )
+                    return
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - converted to a protocol failure
+        except Exception as exc:  # noqa: BLE001 - safety net for router bugs
             await self._emit(
                 "agent.error",
                 message=message,
                 error_code=AHPErrorCode.AGENT_ERROR,
-                detail=f"agent {agent_name!r} failed: {exc}",
+                detail=f"unhandled error while delivering to {agent_name}: {exc}",
             )
             await self._fail(
                 conversation_id,
-                AgentError(f"agent {agent_name!r} failed: {exc}"),
+                AgentError(f"unhandled error while delivering to {agent_name}: {exc}"),
             )
             return
 
