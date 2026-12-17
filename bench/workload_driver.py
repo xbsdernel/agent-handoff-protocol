@@ -27,98 +27,137 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+async def _notify_result(
+    on_result: Callable[[int, Any], Any] | None, idx: int, result: Any
+) -> None:
+    """Invoke the optional result hook (sync or async), logging hook errors."""
+
+    if on_result is None:
+        return
+    try:
+        outcome = on_result(idx, result)
+        if asyncio.iscoroutine(outcome) or isinstance(outcome, asyncio.Future):
+            await outcome
+    except Exception:  # noqa: BLE001 - a broken hook must not break the batch
+        logger.warning("on_result hook failed for index %d", idx, exc_info=True)
+
+
 async def run_closed_loop(
     workflow_fn: Callable[[int], Awaitable[Any]],
     tasks: list[int],
     concurrency: int,
     max_tasks: int | None = None,
+    *,
+    per_workflow_timeout_s: float = 60.0,
+    on_result: Callable[[int, Any], Any] | None = None,
 ) -> list[Any]:
-    """Run *tasks* with at most ``concurrency`` in-flight at any time.
+    """Run *tasks* with at most ``concurrency`` workflows in flight.
 
-    Parameters
-    ----------
-    workflow_fn:
-        async function ``workflow_fn(task_id)`` that returns a result.
-    tasks:
-        ordered list of task identifiers (usually ``[0, 1, ..., n-1]``).
-    concurrency:
-        maximum number of workflows that may run simultaneously.
-    max_tasks:
-        if provided, stop after this many tasks have completed and cancel
-        the remaining in-flight workflows.
+    A pool of ``concurrency`` tracked worker tasks consumes an index queue,
+    so peak in-flight never exceeds ``concurrency`` and every spawned task
+    is awaited/cancelled with the pool. Results are aligned with the input
+    ``tasks`` order for any task ids (position-indexed, R-17).
 
-    Returns
-    -------
-    results:
-        list of results ordered by ``tasks`` order.  Uncompleted entries
-        remain ``None``.
+    Each workflow runs under ``per_workflow_timeout_s``; on timeout it is
+    cancelled and its entry becomes
+    ``{"status": "TIMEOUT_ABORT", "task_id": ...}`` while the batch
+    continues. Other exceptions become ``{"status": "ERROR", ...}``.
+
+    ``max_tasks`` semantics: once that many tasks have *completed*, no new
+    task is launched, in-flight workflows are cancelled and marked
+    ``{"status": "CANCELLED", ...}``, and tasks never launched remain
+    ``None``.
+
+    ``on_result(idx, result)`` (sync or async) is called once per
+    finished/aborted task with its positional index. Without a hook,
+    timeouts/errors are logged at WARNING. External cancellation cancels
+    all workers and in-flight workflows, then re-raises.
     """
+
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     if max_tasks is not None and max_tasks < 1:
         raise ValueError("max_tasks must be >= 1")
+    if per_workflow_timeout_s <= 0:
+        raise ValueError("per_workflow_timeout_s must be > 0")
 
     results: list[Any] = [None] * len(tasks)
+    if not tasks:
+        return results
 
-    # Determine how many tasks we'll actually dispatch
-    dispatch_limit = len(tasks)
-    if max_tasks is not None:
-        dispatch_limit = min(len(tasks), max_tasks)
+    queue: asyncio.Queue[tuple[int, int]] = asyncio.Queue()
+    for idx, task_id in enumerate(tasks):
+        queue.put_nowait((idx, task_id))
 
-    completed = 0
-    # Queue of (index, task_id) still to be dispatched
-    remaining: list[tuple[int, int]] = list(enumerate(tasks[:dispatch_limit]))
-    # Track in-flight by index
-    in_flight: set[int] = set()
-    # Signal workers to stop when max_tasks reached
     stop_event = asyncio.Event()
+    in_flight: dict[int, asyncio.Task[Any]] = {}
+    completed = 0
 
-    async def _worker(idx: int, task_id: int) -> None:
+    async def _worker() -> None:
         nonlocal completed
-        try:
-            async with asyncio.Semaphore(concurrency):
-                # Execute workflow
-                result = await asyncio.wait_for(workflow_fn(task_id), timeout=60.0)
-                results[task_id] = result
-        except TimeoutError:
-            results[task_id] = {"status": "TIMEOUT_ABORT", "task_id": task_id}
-        except Exception as exc:  # noqa: BLE001 - workflow errors are non-fatal
-            results[task_id] = {"status": "ERROR", "task_id": task_id, "error": str(exc)}
-        finally:
-            in_flight.discard(idx)
-            completed += 1
-            # Signal stop if we've reached max_tasks
+        while not stop_event.is_set():
+            try:
+                idx, task_id = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
             if max_tasks is not None and completed >= max_tasks:
+                return
+            inner = asyncio.ensure_future(workflow_fn(task_id))
+            in_flight[idx] = inner
+            result: Any
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.shield(inner), timeout=per_workflow_timeout_s
+                )
+            except TimeoutError:
+                inner.cancel()
+                await asyncio.gather(inner, return_exceptions=True)
+                result = {"status": "TIMEOUT_ABORT", "task_id": task_id}
+                logger.warning(
+                    "workflow task %d timed out after %ss", task_id, per_workflow_timeout_s
+                )
+            except asyncio.CancelledError:
+                if not inner.done():
+                    inner.cancel()
+                await asyncio.gather(inner, return_exceptions=True)
+                in_flight.pop(idx, None)
+                queue.task_done()
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+                result = {"status": "CANCELLED", "task_id": task_id}
+                results[idx] = result
+                await _notify_result(on_result, idx, result)
+                continue
+            except Exception as exc:  # noqa: BLE001 - workflow errors are non-fatal
+                result = {"status": "ERROR", "task_id": task_id, "error": str(exc)}
+                logger.warning("workflow task %d failed: %s", task_id, exc)
+
+            in_flight.pop(idx, None)
+            queue.task_done()
+            # Budget check is synchronous with the increment, so simultaneous
+            # completions cannot overshoot max_tasks: late finishers are
+            # reported CANCELLED rather than counted.
+            if max_tasks is not None and completed >= max_tasks:
+                result = {"status": "CANCELLED", "task_id": task_id}
+            else:
+                completed += 1
+            results[idx] = result
+            if max_tasks is not None and completed >= max_tasks and not stop_event.is_set():
                 stop_event.set()
-            # Launch next task from queue if any
-            await _launch_next()
+                for other in in_flight.values():
+                    other.cancel()
+            await _notify_result(on_result, idx, result)
 
-    async def _launch_next() -> None:
-        nonlocal remaining, in_flight
-        if not remaining:
-            return
-        # If max_tasks already reached, don't launch more
-        if max_tasks is not None and completed >= max_tasks:
-            return
-        idx, task_id = remaining.pop(0)
-        asyncio.create_task(_worker(idx, task_id))
-        in_flight.add(idx)
-
-    # Launch initial batch of tasks up to concurrency
-    for _ in range(concurrency):
-        await _launch_next()
-
-    # Wait for all dispatched tasks to complete
-    while in_flight or remaining:
-        if max_tasks is not None and completed >= max_tasks and not remaining:
-            # All in-flight workers will exit via their finally blocks;
-            # give them a moment then break.
-            if in_flight:
-                await asyncio.sleep(0.1)
-            break
-        await asyncio.sleep(0.05)
-
-    # Any tasks beyond dispatch_limit remain None (already initialized)
+    worker_count = min(concurrency, len(tasks))
+    workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    try:
+        await asyncio.gather(*workers)
+    except asyncio.CancelledError:
+        for task in in_flight.values():
+            task.cancel()
+        await asyncio.gather(*workers, *in_flight.values(), return_exceptions=True)
+        raise
     return results
 
 
@@ -169,6 +208,8 @@ async def run_open_loop(
     max_time_s: float | None = None,
     *,
     on_dispatch: Callable[[int, float], None] | None = None,
+    per_workflow_timeout_s: float = 60.0,
+    on_result: Callable[[int, Any], Any] | None = None,
 ) -> list[Any]:
     """Dispatch tasks according to a cumulative Poisson process.
 
@@ -198,6 +239,12 @@ async def run_open_loop(
     on_dispatch:
         optional callback ``on_dispatch(index, offset_s)`` invoked when a task
         is dispatched, useful for recording the realised schedule.
+    per_workflow_timeout_s:
+        per-task timeout (default 60.0); on expiry the entry becomes
+        ``{"status": "TIMEOUT_ABORT", ...}`` and the batch continues.
+    on_result:
+        optional callback ``on_result(index, result)`` (sync or async) called
+        once per finished/aborted task with its positional index.
 
     Returns
     -------
@@ -213,6 +260,8 @@ async def run_open_loop(
         raise ValueError("max_tasks must be >= 1")
     if max_time_s is not None and max_time_s <= 0:
         raise ValueError("max_time_s must be > 0")
+    if per_workflow_timeout_s <= 0:
+        raise ValueError("per_workflow_timeout_s must be > 0")
 
     results: list[Any] = [None] * len(tasks)
     if not tasks:
@@ -231,12 +280,14 @@ async def run_open_loop(
 
     async def _worker(index: int, task_id: int) -> None:
         try:
-            result = await asyncio.wait_for(workflow_fn(task_id), timeout=60.0)
+            result = await asyncio.wait_for(workflow_fn(task_id), timeout=per_workflow_timeout_s)
             results[index] = result
         except TimeoutError:
             results[index] = {"status": "TIMEOUT_ABORT", "task_id": task_id}
+            logger.warning("workflow task %d timed out after %ss", task_id, per_workflow_timeout_s)
         except asyncio.CancelledError:
             results[index] = {"status": "ABORTED", "task_id": task_id}
+            await _notify_result(on_result, index, results[index])
             raise
         except Exception as exc:  # noqa: BLE001 - workflow errors are non-fatal
             results[index] = {
@@ -244,6 +295,8 @@ async def run_open_loop(
                 "task_id": task_id,
                 "error": str(exc),
             }
+            logger.warning("workflow task %d failed: %s", task_id, exc)
+        await _notify_result(on_result, index, results[index])
 
     try:
         for index in range(dispatch_count):
